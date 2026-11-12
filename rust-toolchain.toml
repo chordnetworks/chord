@@ -1,0 +1,7 @@
+# Pinned, not "stable": each Rust release brings new clippy lints, and with
+# CI treating warnings as errors, a new release would fail a build nobody
+# changed. Move it on by hand, fixing what the new clippy finds in the same
+# change. Builds on Alpine use Alpine's own Rust and ignore this file.
+[toolchain]
+channel = "1.99"
+components = ["rustfmt", "clippy"]

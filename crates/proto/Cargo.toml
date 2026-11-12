@@ -1,0 +1,38 @@
+[package]
+name = "chord-proto"
+description = "The control service between Chord's control plane and its agents, and the signed documents it carries."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+chord-common.workspace = true
+chord-identity.workspace = true
+boring.workspace = true
+coset.workspace = true
+http.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+prost.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-boring.workspace = true
+tokio-stream.workspace = true
+tonic.workspace = true
+tonic-prost.workspace = true
+tower.workspace = true
+tower-service.workspace = true
+tracing.workspace = true
+
+[build-dependencies]
+tonic-prost-build.workspace = true
+
+[dev-dependencies]
+chord-ca.workspace = true
+coset.workspace = true
+rcgen.workspace = true
+time.workspace = true
+
+[lints]
+workspace = true

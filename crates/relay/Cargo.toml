@@ -1,0 +1,42 @@
+[package]
+name = "chord-relay"
+description = "Public relay that terminates CONNECT-IP sessions and forwards packets between overlay nodes."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "chord_relay"
+path = "src/lib.rs"
+
+[dependencies]
+chord-common.workspace = true
+chord-identity.workspace = true
+chord-proto.workspace = true
+tokio.workspace = true
+tokio-quiche.workspace = true
+bytes.workspace = true
+thiserror.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+clap.workspace = true
+serde.workspace = true
+futures.workspace = true
+ipnet.workspace = true
+etcd-client.workspace = true
+serde_json.workspace = true
+async-trait.workspace = true
+boring.workspace = true
+tonic.workspace = true
+metrics.workspace = true
+metrics-exporter-prometheus.workspace = true
+
+[dev-dependencies]
+chord-ca.workspace = true
+metrics-util.workspace = true
+# A paused clock, so a test of the hour without the control plane takes none.
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

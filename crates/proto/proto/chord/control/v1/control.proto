@@ -1,0 +1,385 @@
+// The control service: how the control plane tells agents and relays what to
+// do, and how they say what they did.
+//
+// An agent holds one long-lived Session with the control gateway, and a relay
+// one long-lived RelaySession. The stream's lifetime is the session: when it
+// closes, the caller is no longer connected, and it reconnects to whichever
+// gateway answers. Everything that must work without a session — certificate
+// renewal — is a separate unary call.
+//
+// Messages in each direction are one envelope with a oneof. A receiver that
+// meets a variant it does not know (prost surfaces it as an empty `kind`) logs
+// it and carries on, so new kinds of message can be added without older
+// programs refusing them.
+//
+// Who the caller is comes from the client certificate presented in the TLS
+// handshake, never from a field in a message. The connector id in AgentHello
+// must match it, or the session is refused. A relay's certificate names the
+// relay, and a relay may call RelaySession and nothing else.
+
+syntax = "proto3";
+
+package chord.control.v1;
+
+service Control {
+  // One per connected agent: hello first, then documents down and
+  // acknowledgements, observed state and heartbeats up.
+  rpc Session(stream AgentMessage) returns (stream ServerMessage);
+
+  // One per connected relay: hello first, then the document of each
+  // connector placed on it and each withdrawal down, and what the relay did
+  // with each document up.
+  rpc RelaySession(stream RelayMessage) returns (stream RelayServerMessage);
+
+  // Replace the caller's certificate with a new one over a fresh key. The
+  // caller's current certificate, from the TLS handshake, says who it is.
+  rpc Renew(RenewRequest) returns (RenewResponse);
+}
+
+// ---------------------------------------------------------------------------
+// Envelopes
+// ---------------------------------------------------------------------------
+
+message AgentMessage {
+  oneof kind {
+    AgentHello hello = 1;
+    DesiredStateAck ack = 2;
+    ObservedState observed = 3;
+    Heartbeat heartbeat = 4;
+  }
+}
+
+message ServerMessage {
+  oneof kind {
+    ServerHello hello = 1;
+    DesiredStateSnapshot snapshot = 2;
+    ConnectorRemoved removed = 3;
+  }
+}
+
+message RelayMessage {
+  oneof kind {
+    RelayHello hello = 1;
+    ConnectorAck ack = 2;
+    Heartbeat heartbeat = 3;
+    Reached reached = 4;
+  }
+}
+
+message RelayServerMessage {
+  oneof kind {
+    ConnectorDocument document = 1;
+    ConnectorWithdrawn withdrawn = 2;
+    Synced synced = 3;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Handshake
+// ---------------------------------------------------------------------------
+
+message ProtocolVersion {
+  uint32 major = 1;
+  uint32 minor = 2;
+}
+
+// The first message an agent sends on a session.
+message AgentHello {
+  // Must equal the connector named in the agent's certificate.
+  string connector_id = 1;
+  ProtocolVersion protocol = 2;
+  string agent_version = 3;
+  // Reserved for capability negotiation; empty in protocol 1.0.
+  repeated string capabilities = 4;
+  // The generation the agent is running, or 0 if it has none.
+  uint64 last_applied_generation = 5;
+  // SHA-256 of the payload of that generation's document, or empty.
+  bytes last_config_hash = 6;
+  // Hex serial number of the certificate presented on this connection.
+  string certificate_serial = 7;
+}
+
+// The gateway's answer to AgentHello.
+message ServerHello {
+  ProtocolVersion protocol = 1;
+  // For reporting clock skew. The agent never sets its clock from this.
+  int64 server_time_unix_millis = 2;
+  // The newest generation compiled for this connector, or 0 if none yet.
+  uint64 desired_generation = 3;
+  // An agent older than this stops asking for desired state and keeps
+  // forwarding on the configuration it has. It does not exit.
+  string minimum_supported_agent_version = 4;
+}
+
+// ---------------------------------------------------------------------------
+// Desired state
+// ---------------------------------------------------------------------------
+
+// This session's connector has been deleted in Chord. The agent removes what
+// it set up on the machine and stops. Nothing else is ever read as a
+// deletion: not a refused certificate, not an ended session. Agents built
+// before it ignore it, as they ignore any kind they do not know.
+message ConnectorRemoved {}
+
+// A complete desired-state document. Never a difference from an earlier one.
+message DesiredStateSnapshot {
+  // A COSE_Sign1 structure (RFC 9052) whose payload is a serialized
+  // DesiredState. Its protected headers name the target connector, the
+  // generation and the schema version; its signing certificate travels in
+  // the x5chain header (RFC 9360).
+  bytes signed_document = 1;
+}
+
+// What the agent did with a document.
+message DesiredStateAck {
+  uint64 generation = 1;
+  bytes config_hash = 2;
+  AckResult result = 3;
+  // Human-readable detail for a rejection.
+  string detail = 4;
+}
+
+enum AckResult {
+  ACK_RESULT_UNSPECIFIED = 0;
+  // Verified, persisted, and now this agent's configuration. Says nothing
+  // about whether the world has caught up; that is observed state.
+  ACK_RESULT_APPLIED = 1;
+  // The signature or signing chain did not verify.
+  ACK_RESULT_REJECTED_SIGNATURE = 2;
+  // The document is for a different connector.
+  ACK_RESULT_REJECTED_TARGET = 3;
+  // The schema version is not one this agent understands.
+  ACK_RESULT_REJECTED_SCHEMA = 4;
+  // The document verified but its contents are not usable.
+  ACK_RESULT_REJECTED_INVALID = 5;
+}
+
+// The signed payload of a desired-state document, schema version 1.
+message DesiredState {
+  // Relays to open the data tunnel to, most preferred first.
+  repeated RelayEndpoint relays = 1;
+  // The overlay address assigned to this connector. A consistency check in
+  // schema 1: the relay still assigns the address, and an agent told
+  // something different refuses the tunnel and reports it.
+  string overlay_address = 2;
+  // DER certificates of the roots this agent should trust. A new set is
+  // accepted only from a document verified under a root already trusted.
+  repeated bytes trust_anchors = 3;
+  // Optional; the agent's built-in renewal defaults apply without it.
+  RenewalOverrides renewal = 4;
+  // The customer's network this connector's address is in.
+  OverlayNetwork overlay_network = 5;
+  // What this connector may reach, and who may reach it. A document compiled
+  // before policies existed has none, which means what an empty one means:
+  // it may reach nothing.
+  ConnectorPolicy policy = 6;
+}
+
+message OverlayNetwork {
+  // The network's identifier, a lowercase hyphenated UUID.
+  string id = 1;
+  // Its address range in CIDR form, such as 100.71.16.0/20.
+  string range = 2;
+}
+
+// Everything that grants access to or from one connector. The relay serving
+// the connector is given the same policy, and its copy is the one enforced.
+message ConnectorPolicy {
+  // What the connector may open conversations with.
+  repeated Grant may_reach = 1;
+  // Who may open conversations with it, and so whom it may answer.
+  repeated Grant reachable_by = 2;
+}
+
+// One thing permitted.
+message Grant {
+  // An overlay address: the machine that may be reached, or the machine that
+  // may reach, by which list the grant is in.
+  string address = 1;
+  GrantProtocol protocol = 2;
+  // Empty for every port of the protocol, and always for a protocol without
+  // ports.
+  repeated PortRange ports = 3;
+  // A range behind the binding's destination connector, in CIDR form, such
+  // as 10.0.0.0/16; empty for that connector's own address. The destination
+  // is `address` in may_reach, and the connector itself in reachable_by. Only
+  // in a schema 2 document or later.
+  string range = 4;
+  // Field 5 was a grant with every connector in the network, from the
+  // network's reach setting. A document that still sets it has no address,
+  // and is refused.
+  reserved 5;
+  reserved "everyone";
+  // The network `address` is in, when it is not the connector's own: the
+  // grant crosses from one network into another, and names a range. Absent
+  // within one network. Only in a schema 4 document.
+  OverlayNetwork network = 6;
+}
+
+// A run of ports, both ends included.
+message PortRange {
+  uint32 first = 1;
+  uint32 last = 2;
+}
+
+// Named ServiceProtocol until services were dropped. The numbers are
+// unchanged, so documents signed before then read the same.
+enum GrantProtocol {
+  GRANT_PROTOCOL_UNSPECIFIED = 0;
+  GRANT_PROTOCOL_TCP = 1;
+  GRANT_PROTOCOL_UDP = 2;
+  GRANT_PROTOCOL_ICMP = 3;
+  // Every protocol, on every port.
+  GRANT_PROTOCOL_ANY = 4;
+}
+
+message RelayEndpoint {
+  // An https://host[:port] URL.
+  string url = 1;
+}
+
+message RenewalOverrides {
+  // Renew once this percentage of the certificate's lifetime has passed.
+  optional uint32 renew_at_percent_of_lifetime = 1;
+}
+
+// ---------------------------------------------------------------------------
+// Relays
+// ---------------------------------------------------------------------------
+
+// The first message a relay sends on a session.
+message RelayHello {
+  ProtocolVersion protocol = 1;
+  string relay_version = 2;
+  // The generation it holds for each connector it has a document for. Empty
+  // after a restart: a relay keeps nothing on disk.
+  repeated HeldDocument held = 3;
+}
+
+message HeldDocument {
+  string connector_id = 1;
+  uint64 generation = 2;
+}
+
+// A connector placed on this relay, and its newest document: the very bytes
+// its agent is sent, verified by the relay as the agent verifies them.
+message ConnectorDocument {
+  string connector_id = 1;
+  bytes signed_document = 2;
+}
+
+// What `chord ca sign` writes: every connector's document from a permissions
+// file, for a relay and connectors that run with no control plane. Each is
+// the very bytes the control plane would send, and is verified the same way.
+// Never sent on a session.
+message SignedDocuments {
+  repeated ConnectorDocument documents = 1;
+}
+
+// A connector the relay must forget. Not signed: it can only take access
+// away, and anything able to forge one could as easily drop every message.
+message ConnectorWithdrawn {
+  string connector_id = 1;
+  WithdrawalReason reason = 2;
+}
+
+enum WithdrawalReason {
+  WITHDRAWAL_REASON_UNSPECIFIED = 0;
+  WITHDRAWAL_REASON_DISABLED = 1;
+  WITHDRAWAL_REASON_DELETED = 2;
+  // It is placed on other relays now, or on none.
+  WITHDRAWAL_REASON_NOT_PLACED_HERE = 3;
+}
+
+// Everything the relay was owed when its session opened has been sent.
+message Synced {}
+
+// What a relay did with one connector's document.
+message ConnectorAck {
+  string connector_id = 1;
+  // The document's generation; 0 for one refused, since nothing in a refused
+  // document is believed.
+  uint64 generation = 2;
+  AckResult result = 3;
+  // Human-readable detail for a rejection.
+  string detail = 4;
+}
+
+// What the organization's connectors on this relay reached in customers'
+// networks since the relay last reported: sent every minute while anything
+// was. Each count is added to what was reported before, so a lost report
+// only loses its own minute.
+message Reached {
+  repeated ReachedCount counts = 1;
+}
+
+// Bytes one connector exchanged with one host behind a customer's connector,
+// on one protocol and port, within one hour.
+message ReachedCount {
+  string connector_id = 1;
+  // The customer's network the host is in.
+  string network_id = 2;
+  // The host's IPv4 address, dotted.
+  string host = 3;
+  // The IP protocol number.
+  uint32 protocol = 4;
+  // The port reached, for TCP and UDP; 0 for a protocol without ports.
+  uint32 port = 5;
+  // The start of the hour, a whole multiple of 3600.
+  int64 hour_start_unix_seconds = 6;
+  uint64 bytes_sent = 7;
+  uint64 bytes_received = 8;
+  int64 first_at_unix_millis = 9;
+  int64 last_at_unix_millis = 10;
+}
+
+// ---------------------------------------------------------------------------
+// Observed state
+// ---------------------------------------------------------------------------
+
+// What the agent can see of itself. Sent when something changes, never on a
+// timer, so the control plane can persist transitions without persisting
+// every heartbeat.
+message ObservedState {
+  bool tunnel_up = 1;
+  // The relay the tunnel is to, or empty.
+  string relay = 2;
+  // Whether that is the relay the applied configuration names. This is what
+  // says a relay move has completed rather than stuck.
+  bool on_assigned_relay = 3;
+  uint64 applied_generation = 4;
+  uint64 reconnect_count = 5;
+  string last_disconnect_reason = 6;
+  int64 certificate_expires_unix_seconds = 7;
+  // Agent clock minus server clock, as last measured.
+  int64 clock_skew_millis = 8;
+  // Set when the address in the configuration and the address a relay
+  // assigned disagree.
+  AddressMismatch address_mismatch = 9;
+  // Set when this agent is older than the gateway's minimum version.
+  bool below_minimum_version = 10;
+}
+
+message AddressMismatch {
+  string in_configuration = 1;
+  string assigned_by_relay = 2;
+}
+
+// Liveness only. Carries no state, so it never becomes a write.
+message Heartbeat {}
+
+// ---------------------------------------------------------------------------
+// Renewal
+// ---------------------------------------------------------------------------
+
+message RenewRequest {
+  // A PEM certificate signing request over the caller's new public key.
+  string csr_pem = 1;
+}
+
+message RenewResponse {
+  // The new certificate followed by the CA that issued it.
+  string certificate_pem = 1;
+  // The roots the caller should trust Chord's servers through.
+  string trust_bundle_pem = 2;
+}

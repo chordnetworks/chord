@@ -1,0 +1,39 @@
+[package]
+name = "chord-ca"
+description = "Chord's certificate tool: makes a PKI, issues connector and relay certificates, and signs permissions files."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "chord_ca"
+path = "src/lib.rs"
+
+[dependencies]
+chord-common.workspace = true
+chord-identity.workspace = true
+chord-proto.workspace = true
+anyhow.workspace = true
+async-trait.workspace = true
+boring.workspace = true
+bytes.workspace = true
+clap.workspace = true
+ipnet.workspace = true
+serde.workspace = true
+toml.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+rcgen.workspace = true
+thiserror.workspace = true
+time.workspace = true
+tokio.workspace = true
+tokio-boring.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+x509-parser.workspace = true
+
+[lints]
+workspace = true

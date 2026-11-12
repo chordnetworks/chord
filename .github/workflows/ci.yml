@@ -1,0 +1,33 @@
+# Every push and pull request: formatting, lints and the full test suite.
+# This repository holds only the open crates, so the whole workspace is
+# exactly those. rust-toolchain.toml picks the toolchain and its components;
+# rustup, already on GitHub's runners, installs it on first use.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      # BoringSSL's build needs cmake, which the runner has; the control
+      # protocol's generated code needs protoc, which it does not.
+      - name: Install protoc
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends protobuf-compiler
+
+      - name: Formatting
+        run: cargo fmt --all --check
+
+      - name: Lints
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Tests
+        run: cargo test --workspace

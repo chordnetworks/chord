@@ -1,0 +1,18 @@
+[package]
+name = "chord-identity"
+description = "Chord's certificate handling: verifying who a certificate names, and issuing certificates."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+chord-common.workspace = true
+boring.workspace = true
+rcgen.workspace = true
+thiserror.workspace = true
+time.workspace = true
+x509-parser.workspace = true
+
+[lints]
+workspace = true

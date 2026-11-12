@@ -1,0 +1,23 @@
+[package]
+name = "chord"
+description = "The one Chord program: the connector, the relay and the certificate tool, chosen by subcommand."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "chord"
+path = "src/main.rs"
+
+[dependencies]
+chord-ca.workspace = true
+chord-common.workspace = true
+chord-connector.workspace = true
+chord-relay.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

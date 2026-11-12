@@ -1,0 +1,140 @@
+//! `chord`: the one program Chord ships. Which part of Chord it is comes
+//! from its first word:
+//!
+//! ```text
+//! chord connector run | enroll <token> | uninstall
+//! chord relay run
+//! chord ca init | issue connector | issue relay | sign
+//! chord status
+//! chord version
+//! ```
+//!
+//! Each role is a library crate with its own `run(args)`; this file only
+//! chooses one and hands it the rest of the command line, unparsed, so each
+//! keeps its own flags and help. `status` and `version` sit at the top
+//! level because they are about the machine and the program, not one role.
+
+use std::ffi::OsString;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use anyhow::Result;
+use chord_connector::control::AGENT_VERSION;
+use clap::Parser;
+
+#[derive(Debug, Parser)]
+#[command(name = "chord", version = AGENT_VERSION, about = "Chord: connectors, relays and their certificates")]
+enum Chord {
+    /// Join this machine to a Chord network, or remove it.
+    #[command(disable_help_flag = true)]
+    Connector {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<OsString>,
+    },
+    /// Relay packets between connectors.
+    #[command(disable_help_flag = true)]
+    Relay {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<OsString>,
+    },
+    /// Make a PKI, issue certificates from it, and sign a permissions file.
+    #[command(disable_help_flag = true)]
+    Ca {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<OsString>,
+    },
+    /// Say what this machine's connector is, from its identity directory
+    /// alone; nothing is dialled.
+    Status {
+        /// The connector's `--identity-dir`.
+        #[arg(long, env = "CHORD_IDENTITY_DIR")]
+        identity_dir: PathBuf,
+    },
+    /// Print this program's version and build.
+    Version,
+}
+
+fn main() -> ExitCode {
+    match Chord::parse() {
+        Chord::Version => {
+            println!("chord {AGENT_VERSION}");
+            ExitCode::SUCCESS
+        }
+        Chord::Status { identity_dir } => match chord_connector::status::describe(&identity_dir) {
+            Ok(description) => {
+                print!("{description}");
+                ExitCode::SUCCESS
+            }
+            Err(reason) => {
+                eprintln!("chord status: {reason}");
+                ExitCode::FAILURE
+            }
+        },
+        Chord::Connector { args } => run_role(chord_connector::cli::run(args)),
+        Chord::Relay { args } => run_role(chord_relay::cli::run(args)),
+        // `chord ca` only writes files, so it needs no runtime of its own;
+        // it runs on the same one so it logs and fails like every role.
+        Chord::Ca { args } => run_role(async { chord_ca::cli::run(args) }),
+    }
+}
+
+/// Runs one role to completion on a multi-threaded runtime, with logging,
+/// and reports its error the way `main` returning one always has.
+fn run_role(role: impl Future<Output = Result<()>>) -> ExitCode {
+    chord_common::tracing::init();
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("Error: cannot start the runtime: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match runtime.block_on(role) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("Error: {error:?}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, reason = "a test that fails may stop")]
+mod tests {
+    use clap::CommandFactory;
+
+    use super::*;
+
+    /// `--version` names the build as well as the version, so two builds of
+    /// one version can be told apart on a machine.
+    #[test]
+    fn the_version_names_the_build() {
+        let version = Chord::command().get_version().map(str::to_owned);
+        assert_eq!(version.as_deref(), Some(AGENT_VERSION));
+        let build = AGENT_VERSION
+            .strip_prefix(concat!(env!("CARGO_PKG_VERSION"), "+"))
+            .unwrap();
+        assert_ne!(build, "");
+    }
+
+    /// A role's flags, help included, reach the role untouched.
+    #[test]
+    fn a_role_gets_the_rest_of_the_line() {
+        let parsed = Chord::try_parse_from([
+            "chord",
+            "connector",
+            "run",
+            "--help",
+            "--identity-dir",
+            "/x",
+        ])
+        .unwrap();
+        let Chord::Connector { args } = parsed else {
+            unreachable!("parsed as {parsed:?}");
+        };
+        assert_eq!(args, ["run", "--help", "--identity-dir", "/x"]);
+    }
+}
