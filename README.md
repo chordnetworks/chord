@@ -1,13 +1,15 @@
 # Chord
 
-Chord gives you private connectivity into your customers' networks, and
-leaves your customers holding the approval: nothing of yours reaches into
-their network until they approve it, and they can revoke it at any time. The
-pieces that carry the traffic are open source and in this repository: the
-connector, which joins a machine to Chord; the relay, which connectors dial
-out to and which enforces every permission; and `chord ca`, the certificate
-tool. Chord's hosted cloud runs the neutral place where you ask and your
-customers approve or revoke, which neither of you runs alone.
+Chord connects machines on different private networks so each reaches the
+others by a private address. Every machine only dials out, so none accepts
+inbound connections, and traffic flows only where a signed permission allows
+it, enforced by the relay on every packet. This repository is that network:
+the connector, which joins a machine to Chord; the relay, which connectors
+dial out to and which enforces every permission; and `chord ca`, the
+certificate tool. Chord's hosted service is built on it, and adds what one
+party running it alone cannot: private connectivity into your customers'
+networks, with a neutral place where you ask and your customers approve or
+revoke.
 
 All three are one program, `chord`: `chord connector`, `chord relay` and
 `chord ca`. They run on Linux.
