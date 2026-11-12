@@ -210,8 +210,10 @@ mod linux {
                 flags: (libc::IFF_TUN | libc::IFF_NO_PI) as libc::c_short,
                 _padding: [0; 22],
             };
+            // `c_char` is signed on x86_64 and unsigned on arm64; taking the
+            // byte as it is, rather than casting, is right on both.
             for (slot, byte) in request.name.iter_mut().zip(requested_name.bytes()) {
-                *slot = byte as libc::c_char;
+                *slot = libc::c_char::from_ne_bytes([byte]);
             }
 
             // SAFETY: `request` is a correctly sized, initialised ifreq and
