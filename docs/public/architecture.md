@@ -5,7 +5,7 @@ It says what the parts are, how each proves who it is, where permissions are
 decided and enforced, what a relay can see, and what this repository does not
 contain. Everything here describes the code as it is today.
 
-## The parts, and what runs where
+## Components
 
 Chord connects machines on different private networks so that each reaches
 the others by a private address, without any of them accepting inbound
@@ -69,7 +69,7 @@ hosting without a control plane, `chord ca issue connector` generates the
 key and writes the identity to the connector's directory instead, and nothing
 renews it.
 
-## Permissions: where they come from, and where they are enforced
+## Permissions
 
 A connector reaches only what a permission lets it reach. Nothing is
 reachable by default, and there is no setting that opens a network.
@@ -105,7 +105,7 @@ permission to be reached lets through only answers, not new connections the
 other way. The connector checks what it sends against its own copy of the
 same document, but the relay's check is the one that decides.
 
-## What a relay can and cannot see
+## Relay visibility
 
 A relay decrypts each hop. The QUIC connection from a connector ends at the
 relay, which has to read each packet to enforce permissions on it, and then
@@ -132,7 +132,7 @@ between a browser and a server. It cannot sign or alter a configuration
 document, so it cannot give a connector permissions or an address the
 signer did not.
 
-## What is deliberately not here
+## Not in this repository
 
 - **The hosted control plane** is the service that turns customers' settings
   into signed documents, issues and renews connector certificates, and tells

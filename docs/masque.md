@@ -1,9 +1,9 @@
-# MASQUE, CONNECT-IP, and what quiche gives us
+# MASQUE and CONNECT-IP
 
 Protocol-level detail for the tunnel between agent and relay. Read
 [How Chord is built](public/architecture.md) first.
 
-## The standards involved
+## Standards
 
 | RFC | What it defines | How we use it |
 |-----|-----------------|---------------|
@@ -41,7 +41,7 @@ client certificate the relay verifies (see
 [How Chord is built](public/architecture.md#identities)); the relay admits the connector
 that certificate names, and no header can change that.
 
-## What is standard and what is ours
+## Standard and custom parts
 
 | Behaviour | Source |
 |-----------|--------|
@@ -68,7 +68,7 @@ stays up, and a relay that dies without sending a close frame is detected
 within about 20 seconds, after which the agent reconnects. The relay keeps
 tokio-quiche's default idle timeout and relies on the agent's pings.
 
-## Session lifecycle on the relay
+## Relay session lifecycle
 
 ```text
 NewFlow event            driver announces the datagram flow for a CONNECT request
@@ -192,7 +192,7 @@ relay                                            agent
   carry traffic for a network behind it. This relay's router is keyed by host
   address, so it declines such an offer by ignoring it.
 
-## What quiche and tokio-quiche already provide
+## quiche and tokio-quiche
 
 Findings from reading quiche 0.29.3 and tokio-quiche 0.19.1.
 
@@ -227,7 +227,7 @@ Findings from reading quiche 0.29.3 and tokio-quiche 0.19.1.
 - Capsules are just `OutboundFrame::Body` / `InboundFrame::Body` bytes.
 - Compiles on macOS (used for development) and Linux (the target).
 
-### Mapping our concepts onto tokio-quiche
+### Mapping to tokio-quiche
 
 | Our concept | tokio-quiche |
 |-------------|--------------|
@@ -240,7 +240,7 @@ Findings from reading quiche 0.29.3 and tokio-quiche 0.19.1.
 | `IpTunnel::recv_packet` | `InboundFrame::Datagram(buf)` from the flow's `recv`, strip context id, `IpPacket::parse` |
 | Capsules | `OutboundFrame::Body` / `InboundFrame::Body` on the request stream, encoded and decoded by `common/protocol.rs` |
 
-## What we must implement
+## What Chord implements
 
 1. Building and validating the CONNECT-IP request and response headers.
 2. Context id handling on every datagram (tokio-quiche only handles the
@@ -248,7 +248,7 @@ Findings from reading quiche 0.29.3 and tokio-quiche 0.19.1.
 3. The capsule codec and the three RFC 9484 capsule types.
 4. Everything above the tunnel: TUN, routes, overlay routing, IPAM, auth.
 
-## Open questions for later milestones
+## Open questions
 
 - Resolved in Milestone 2: extended CONNECT works end to end; tokio-quiche
   creates the datagram flow on both sides and the CONNECT-IP request is

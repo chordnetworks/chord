@@ -18,7 +18,7 @@ Before reading the code, read [How Chord is built](docs/public/architecture.md):
 the parts, the certificates, where permissions are enforced, and what a relay
 can and cannot see.
 
-## Quickstart: hosting it yourself
+## Quickstart: self-hosted
 
 With no Chord service at all: make a certificate authority, give a relay and
 two connectors certificates from it, write down what may reach what, sign
@@ -139,7 +139,7 @@ On real machines the commands are the same without the containers: copy
 `chord`, the signed file and each machine's own certificate to it, and run
 the connector as root, since it creates a network interface.
 
-## Quickstart: with Chord's cloud
+## Quickstart: hosted
 
 With Chord's cloud, you create a connector in the Console instead of
 writing a permissions file, and the connector gets its certificate itself,
@@ -164,7 +164,7 @@ use the identity in `/var/lib/chord/identity`. `chord status
 --identity-dir /var/lib/chord/identity` says which connector the machine
 is, when its certificate expires, and its address.
 
-## Licence, and the name Chord
+## Licence and trademark
 
 The code in this repository is licensed under the
 [Apache License, Version 2.0](LICENSE). The name Chord is not: the licence

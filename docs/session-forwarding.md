@@ -1,4 +1,4 @@
-# Session lifecycle and packet forwarding, in detail
+# Session lifecycle and packet forwarding
 
 This walks through exactly what the relay creates when a node connects, and
 exactly what wakes up, in what order, when one node sends a packet to
@@ -15,7 +15,7 @@ The two things worth holding onto going in:
   nothing, until exactly one of its branches has something ready. Nothing
   polls in a hot loop; each task is asleep until a specific event wakes it.
 
-## Setup: what exists before any packet flows
+## Setup
 
 This happens once per node, when its CONNECT-IP request is accepted. No
 `select!` is involved yet; it is ordinary sequential code.
@@ -61,7 +61,7 @@ This is what makes "send a packet to node B" safe without a lock: anyone can
 push into B's queue, but only B's own forwarder task can ever pull out of
 it.
 
-## Forwarding: node A sends a packet to node B
+## Forwarding
 
 7. A's real machine sends a packet, which arrives on A's QUIC connection.
    This wakes `SessionForwarder(A)` out of its parked `select!` — the
@@ -94,7 +94,7 @@ knows only "push into whatever handle the router gave me." B's forwarder
 never knows or cares who put a packet in its queue; it just drains
 whatever's there and sends it.
 
-## Why this shape
+## Design rationale
 
 This is the same handle/task split used elsewhere in the codebase (for
 example `Netlink`'s connection handle in
