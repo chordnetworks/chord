@@ -404,12 +404,15 @@ name = "chord"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "boring",
  "chord-ca",
  "chord-common",
  "chord-connector",
+ "chord-proto",
  "chord-relay",
  "clap",
  "tokio",
+ "uuid",
 ]
 
 [[package]]

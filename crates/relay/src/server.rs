@@ -119,7 +119,13 @@ impl RelayServer {
                     reason: error.to_string(),
                 }
             })?;
-            info!(file = %file.path.display(), connectors = held, "holding every document in the signed file");
+            // A file with no connectors is how `chord server init` leaves
+            // one, so the first start says plainly that it is not a fault.
+            if held == 0 {
+                info!(file = %file.path.display(), "serving no connectors yet: the signed file names none");
+            } else {
+                info!(file = %file.path.display(), connectors = held, "holding every document in the signed file");
+            }
         }
         let authenticator = ConnectorAuthenticator::new(Arc::clone(&documents));
         let overlay = match cluster.clone() {

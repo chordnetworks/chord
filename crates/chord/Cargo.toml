@@ -16,8 +16,13 @@ chord-common.workspace = true
 chord-connector.workspace = true
 chord-relay.workspace = true
 anyhow.workspace = true
+boring.workspace = true
 clap.workspace = true
 tokio.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+chord-proto.workspace = true
 
 [lints]
 workspace = true

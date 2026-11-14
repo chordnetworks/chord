@@ -5,14 +5,20 @@
 //! chord connector run | enroll <token> | uninstall
 //! chord relay run
 //! chord ca init | issue connector | issue relay | sign
+//! chord server init | run
 //! chord status
 //! chord version
 //! ```
 //!
 //! Each role is a library crate with its own `run(args)`; this file only
 //! chooses one and hands it the rest of the command line, unparsed, so each
-//! keeps its own flags and help. `status` and `version` sit at the top
-//! level because they are about the machine and the program, not one role.
+//! keeps its own flags and help. `server` is the exception: it is the
+//! certificate tool and the relay together on one machine, for someone
+//! hosting Chord themselves, so it lives here, the one crate with both.
+//! `status` and `version` sit at the top level because they are about the
+//! machine and the program, not one role.
+
+mod server;
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -40,6 +46,12 @@ enum Chord {
     /// Make a PKI, issue certificates from it, and sign a permissions file.
     #[command(disable_help_flag = true)]
     Ca {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<OsString>,
+    },
+    /// Set up this machine to host Chord yourself, and run its relay.
+    #[command(disable_help_flag = true)]
+    Server {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<OsString>,
     },
@@ -75,6 +87,7 @@ fn main() -> ExitCode {
         // `chord ca` only writes files, so it needs no runtime of its own;
         // it runs on the same one so it logs and fails like every role.
         Chord::Ca { args } => run_role(async { chord_ca::cli::run(args) }),
+        Chord::Server { args } => run_role(server::run(args)),
     }
 }
 
@@ -136,5 +149,23 @@ mod tests {
             unreachable!("parsed as {parsed:?}");
         };
         assert_eq!(args, ["run", "--help", "--identity-dir", "/x"]);
+    }
+
+    #[test]
+    fn server_gets_the_rest_of_the_line() {
+        let parsed = Chord::try_parse_from([
+            "chord",
+            "server",
+            "init",
+            "--address",
+            "relay",
+            "--dir",
+            "/x",
+        ])
+        .unwrap();
+        let Chord::Server { args } = parsed else {
+            unreachable!("parsed as {parsed:?}");
+        };
+        assert_eq!(args, ["init", "--address", "relay", "--dir", "/x"]);
     }
 }

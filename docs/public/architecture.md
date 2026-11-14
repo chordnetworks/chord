@@ -28,6 +28,15 @@ connections. Three parts do it, all in one program, `chord`:
   certificates from it, and signs the file of permissions that relays and
   connectors run from. It never talks to the network.
 
+When you host Chord yourself, one machine usually does both the signing and
+the relaying, and `chord server` sets it up: `chord server init --address
+<name>` makes, in `/var/lib/chord`, the certificate authority, the relay's
+certificate for the name connectors will dial, and a permissions file for
+the range 100.96.0.0/24 naming no connectors yet, signed. `chord server
+run` then starts the relay from that folder, with no paths to give. Both
+are the certificate tool and the relay as they are; connectors are still
+added with `chord ca`.
+
 No packet passes through anything but connectors and relays.
 
 ## Identities
@@ -43,7 +52,7 @@ signing one kind of certificate:
 |---|---|---|
 | Connector CA | Connector certificates | 7 days when a control plane issues them, renewed half way through; a year by default from `chord ca issue connector` |
 | Relay CA | Relay certificates | A year by default (`chord ca issue relay`) |
-| Configuration signing CA | The certificates that sign configuration | A day, from the hosted control plane; whatever `chord ca sign --lifetime` is given, when hosting it yourself |
+| Configuration signing CA | The certificates that sign configuration | A day, from the hosted control plane; whatever `chord ca sign --lifetime` is given, when hosting it yourself; a year from `chord server init`, as long as the certificate authority |
 
 The root and the three CAs that `chord ca init` makes last a year. Their keys
 are files on disk, which suits one person hosting Chord, not a large

@@ -27,7 +27,9 @@ pub mod sign;
 pub mod store;
 pub mod tokens;
 
-pub use dev_pki::{DevPki, DevPkiError, DevPkiOptions, IdentityShape, IssuedRelayCertificate};
+pub use dev_pki::{
+    DEV_CA_LIFETIME, DevPki, DevPkiError, DevPkiOptions, IdentityShape, IssuedRelayCertificate,
+};
 
 /// The PKI layout, defined in `chord-identity` and re-exported because every
 /// user of a development PKI needs it.

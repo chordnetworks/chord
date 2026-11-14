@@ -12,7 +12,9 @@ networks, with a neutral place where you ask and your customers approve or
 revoke.
 
 All three are one program, `chord`: `chord connector`, `chord relay` and
-`chord ca`. They run on Linux.
+`chord ca`. They run on Linux. `chord server` sets up and runs the
+certificate tool and the relay together, on the one machine that signs and
+relays when you host Chord yourself.
 
 Before reading the code, read [How Chord is built](docs/public/architecture.md):
 the parts, the certificates, where permissions are enforced, and what a relay
@@ -20,86 +22,96 @@ can and cannot see.
 
 ## Quickstart: self-hosted
 
-With no Chord service at all: make a certificate authority, give a relay and
-two connectors certificates from it, write down what may reach what, sign
-it, and run them. Everything runs in containers on one machine with Docker,
-Linux or macOS alike, and takes a few minutes once the first build is done.
+With no Chord service at all: one command sets up the machine that signs and
+relays, a second starts the relay, and then you add two connectors and say
+what may reach what. Everything runs in containers on one machine with
+Docker, Linux or macOS alike, and takes a few minutes once the first build
+is done.
 
 **1. Build `chord`.** It is linked statically, so the one file runs on any
 Linux of your machine's processor. `c` runs it once in a throwaway Alpine
-container with the folder `quickstart` as its working directory.
+container with the folder `quickstart` as its working directory, and
+`quickstart/chord` as `/var/lib/chord`, the folder Chord keeps its
+certificates and permissions in.
 
 ```bash
 docker buildx build --output type=local,dest=quickstart/bin .   # several minutes the first time
 cd quickstart
-c() { docker run --rm -v "$PWD:/work" -w /work alpine:3.23 /work/bin/chord "$@"; }
+mkdir chord
+c() { docker run --rm -v "$PWD:/work" -v "$PWD/chord:/var/lib/chord" -w /work alpine:3.23 /work/bin/chord "$@"; }
 c version
 ```
 
-**2. A certificate authority, and a certificate for each of three
-machines:** a relay, and two connectors called `web-1` and `db-1`.
+**2. Set up the machine that signs and relays.** Tell it the one thing it
+cannot know: the name or address your connectors will dial. Here that is
+`relay`, the name its container will have.
 
 ```bash
-c ca init --dir pki
-c ca issue relay --dir pki --name file-1 --dns-name relay
-c ca issue connector --dir pki --connector 00000000-0000-4000-8000-000000000001 --identity-dir web-1 --lifetime 30d
-c ca issue connector --dir pki --connector 00000000-0000-4000-8000-000000000002 --identity-dir db-1 --lifetime 30d
+c server init --address relay
+#  /var/lib/chord is ready to host Chord:
+#    a certificate authority, so this machine can sign (lasts a year)
+#    a certificate for the relay at relay
+#    addresses for connectors from 100.96.0.0/24
+#    permissions.toml, naming no connectors yet, signed into permissions.signed (lasts a year)
+#
+#  Start the relay with:
+#    chord server run
 ```
 
-The relay's certificate is valid for the name `relay`, the container name
-the connectors will dial. Each connector's identity is written straight into
-its own folder.
+Run it again and it says the folder is already set up, and changes nothing.
 
-**3. What may reach what, signed.** The permissions file names the network,
-each connector with its address and relay, and the permissions between
-them, each one way. This one lets `web-1` ping `db-1`, and nothing else.
+**3. Start the relay.** It needs no paths: everything is in the folder.
 
 ```bash
-cat > chord.toml <<'TOML'
-[network]
-id = "5f0c2c8e-5d4b-4f7e-9a51-3b2f6f1d9e20"
-range = "100.96.0.0/24"
+docker network create chord-quickstart
+docker run -d --name relay --network chord-quickstart \
+  -v "$PWD:/work" -v "$PWD/chord:/var/lib/chord" alpine:3.23 /work/bin/chord server run
+docker logs relay      # serving no connectors yet
+```
+
+**4. Two connectors, and what may reach what.** Each connector gets a
+certificate, written straight into its own folder. Then
+`chord/permissions.toml`, whose comments say all of this, names each
+connector with its address and relay, and the permissions between them,
+each one way. This one lets `web-1` ping `db-1`, and nothing else. Sign it,
+and restart the relay so it reads the signed file again.
+
+```bash
+c ca issue connector --dir /var/lib/chord --connector 00000000-0000-4000-8000-000000000001 --identity-dir web-1
+c ca issue connector --dir /var/lib/chord --connector 00000000-0000-4000-8000-000000000002 --identity-dir db-1
+cat >> chord/permissions.toml <<'TOML'
 
 [[connectors]]
 name = "web-1"
 id = "00000000-0000-4000-8000-000000000001"
 address = "100.96.0.2"
-relays = ["https://relay:4433"]
+relays = ["https://relay:443"]
 
 [[connectors]]
 name = "db-1"
 id = "00000000-0000-4000-8000-000000000002"
 address = "100.96.0.3"
-relays = ["https://relay:4433"]
+relays = ["https://relay:443"]
 
 [[permissions]]
 from = "web-1"
 to = "db-1"
 protocol = "icmp"
 TOML
-c ca sign --dir pki chord.toml --out chord.signed --lifetime 7d
+c ca sign --dir /var/lib/chord /var/lib/chord/permissions.toml --out /var/lib/chord/permissions.signed --lifetime 365d
+docker restart relay
+for n in web-1 db-1; do
+  docker run -d --name $n --network chord-quickstart --cap-add NET_ADMIN --device /dev/net/tun \
+    -v "$PWD:/work" -v "$PWD/chord:/var/lib/chord" -w /work alpine:3.23 \
+    /work/bin/chord connector run --configuration /var/lib/chord/permissions.signed \
+    --identity-dir $n --ca /var/lib/chord/root.crt
+done
 ```
 
 A permission also takes `protocol = "tcp"` or `"udp"` with
 `ports = ["5432", "8000-8099"]`, `protocol = "any"`, and
 `behind = "10.0.5.0/24"` for a range of machines behind the destination
 connector that run nothing themselves.
-
-**4. The relay and two connectors**, each reading the signed file once, at
-start.
-
-```bash
-docker network create chord-quickstart
-docker run -d --name relay --network chord-quickstart -v "$PWD:/work" -w /work alpine:3.23 \
-  /work/bin/chord relay run --listen 0.0.0.0:4433 \
-  --cert pki/relay-file-1.crt --key pki/relay-file-1.key --connector-ca pki/connector-ca.crt \
-  --configuration chord.signed --ca pki/root.crt
-for n in web-1 db-1; do
-  docker run -d --name $n --network chord-quickstart --cap-add NET_ADMIN --device /dev/net/tun \
-    -v "$PWD:/work" -w /work alpine:3.23 \
-    /work/bin/chord connector run --configuration chord.signed --identity-dir $n --ca pki/root.crt
-done
-```
 
 **5. Traffic crosses, and only where permitted.**
 
@@ -114,14 +126,14 @@ docker exec web-1 /work/bin/chord status --identity-dir web-1
 the connectors. Nothing changes until you do.
 
 ```bash
-cat >> chord.toml <<'TOML'
+cat >> chord/permissions.toml <<'TOML'
 
 [[permissions]]
 from = "db-1"
 to = "web-1"
 protocol = "icmp"
 TOML
-c ca sign --dir pki chord.toml --out chord.signed --lifetime 7d
+c ca sign --dir /var/lib/chord /var/lib/chord/permissions.toml --out /var/lib/chord/permissions.signed --lifetime 365d
 docker restart relay web-1 db-1
 sleep 5
 docker exec db-1 ping -c 2 100.96.0.2         # answered now
@@ -135,9 +147,12 @@ docker network rm chord-quickstart
 cd .. && rm -rf quickstart
 ```
 
-On real machines the commands are the same without the containers: copy
-`chord`, the signed file and each machine's own certificate to it, and run
-the connector as root, since it creates a network interface.
+On real machines the commands are the same without the containers. On the
+machine your connectors can reach, `sudo chord server init --address
+relay.example.com`, then `sudo chord server run`; the relay listens on UDP
+port 443. Give each connector's machine `chord`, its own identity folder,
+`permissions.signed` and `root.crt`, and run the connector as root, since it
+creates a network interface.
 
 ## Quickstart: hosted
 

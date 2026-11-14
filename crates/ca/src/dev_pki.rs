@@ -46,7 +46,7 @@ use chord_identity::issuance::{AuthorityError, common_name, random_serial, set_v
 
 /// Development CAs and servers live a year; nobody wants to regenerate them
 /// mid-week.
-const DEV_CA_LIFETIME: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+pub const DEV_CA_LIFETIME: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 
 #[derive(Debug, Error)]
 pub enum DevPkiError {
