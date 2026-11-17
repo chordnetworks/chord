@@ -5,7 +5,7 @@
 //! chord connector run | enroll <token> | uninstall
 //! chord relay run
 //! chord ca init | issue connector | issue relay | sign
-//! chord server init | run
+//! chord server init | run | add <name>
 //! chord status
 //! chord version
 //! ```
@@ -49,7 +49,8 @@ enum Chord {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<OsString>,
     },
-    /// Set up this machine to host Chord yourself, and run its relay.
+    /// Set up this machine to host Chord yourself, add connectors, and run
+    /// its relay.
     #[command(disable_help_flag = true)]
     Server {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]

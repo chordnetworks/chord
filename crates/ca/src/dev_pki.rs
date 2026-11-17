@@ -103,6 +103,25 @@ pub enum IdentityShape {
     InTrustDomain(TrustDomain),
 }
 
+/// A connector's identity, as the three files of its identity directory
+/// hold it.
+pub struct IssuedIdentity {
+    pub private_key_pem: String,
+    /// The connector's certificate, followed by the connector CA's.
+    pub certificate_pem: String,
+    /// The root.
+    pub trust_bundle_pem: String,
+}
+
+impl std::fmt::Debug for IssuedIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The private key never appears in a log line.
+        f.debug_struct("IssuedIdentity")
+            .field("certificate_pem", &self.certificate_pem)
+            .finish_non_exhaustive()
+    }
+}
+
 /// A development PKI on disk.
 #[derive(Debug)]
 pub struct DevPki {
@@ -239,6 +258,18 @@ impl DevPki {
         self.write_identity(identity_dir, connector, &IdentityShape::Valid, lifetime)
     }
 
+    /// As [`Self::issue_identity_lasting`], handed back rather than written:
+    /// what `chord server add` puts into the one file a connector joins
+    /// with, so the private key is never written anywhere else on the
+    /// signing machine.
+    pub fn identity_lasting(
+        &self,
+        connector: ConnectorId,
+        lifetime: Duration,
+    ) -> Result<IssuedIdentity, DevPkiError> {
+        self.make_identity(connector, &IdentityShape::Valid, lifetime)
+    }
+
     fn write_identity(
         &self,
         identity_dir: &Path,
@@ -246,6 +277,29 @@ impl DevPki {
         shape: &IdentityShape,
         lifetime: Duration,
     ) -> Result<(), DevPkiError> {
+        let identity = self.make_identity(connector, shape, lifetime)?;
+        fs::create_dir_all(identity_dir).map_err(|source| write_error(identity_dir, source))?;
+        write_private(
+            &identity_dir.join(identity_files::PRIVATE_KEY),
+            &identity.private_key_pem,
+        )?;
+        write_public(
+            &identity_dir.join(identity_files::CERTIFICATE),
+            &identity.certificate_pem,
+        )?;
+        write_public(
+            &identity_dir.join(identity_files::TRUST_BUNDLE),
+            &identity.trust_bundle_pem,
+        )?;
+        Ok(())
+    }
+
+    fn make_identity(
+        &self,
+        connector: ConnectorId,
+        shape: &IdentityShape,
+        lifetime: Duration,
+    ) -> Result<IssuedIdentity, DevPkiError> {
         let key = KeyPair::generate().map_err(DevPkiError::KeyGeneration)?;
         let trust_domain = match shape {
             IdentityShape::InTrustDomain(other) => other,
@@ -279,20 +333,11 @@ impl DevPki {
             .signed_by(&key, issuer)
             .map_err(DevPkiError::Certificate)?;
 
-        fs::create_dir_all(identity_dir).map_err(|source| write_error(identity_dir, source))?;
-        write_private(
-            &identity_dir.join(identity_files::PRIVATE_KEY),
-            &key.serialize_pem(),
-        )?;
-        write_public(
-            &identity_dir.join(identity_files::CERTIFICATE),
-            &format!("{}{issuer_pem}", certificate.pem()),
-        )?;
-        write_public(
-            &identity_dir.join(identity_files::TRUST_BUNDLE),
-            &self.root_pem,
-        )?;
-        Ok(())
+        Ok(IssuedIdentity {
+            private_key_pem: key.serialize_pem(),
+            certificate_pem: format!("{}{issuer_pem}", certificate.pem()),
+            trust_bundle_pem: self.root_pem.clone(),
+        })
     }
 
     /// Issues the relay `name` a certificate for a year, valid for agents
@@ -717,6 +762,35 @@ mod tests {
             (expected - 60..=expected).contains(&remaining),
             "expires in {remaining}s, not 30 days"
         );
+    }
+
+    /// An identity handed back is what one written holds: the connector's
+    /// certificate chaining to the root through the connector CA, and the
+    /// root as the trust bundle.
+    #[test]
+    fn an_identity_in_memory_is_what_one_written_holds() {
+        let pki = scratch_pki("in-memory");
+        let connector = ConnectorId::parse("00000000-0000-0000-0000-000000000001").unwrap();
+        let identity = pki
+            .identity_lasting(connector, Duration::from_secs(60 * 60))
+            .unwrap();
+
+        let chain = X509::stack_from_pem(identity.certificate_pem.as_bytes()).unwrap();
+        let [leaf, intermediate] = chain.as_slice() else {
+            unreachable!("a connector's certificate is followed by its CA's");
+        };
+        assert_eq!(
+            uris(leaf),
+            [format!(
+                "spiffe://dev.chordnetworks.io/connector/{connector}"
+            )]
+        );
+        assert!(chains_to_the_root(&pki, leaf, intermediate));
+        assert_eq!(
+            identity.trust_bundle_pem,
+            fs::read_to_string(pki.path(pki_files::ROOT_CERT)).unwrap()
+        );
+        assert!(!format!("{identity:?}").contains("PRIVATE KEY"));
     }
 
     /// A PKI made before relays had a CA is given one by the first relay

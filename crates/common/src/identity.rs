@@ -70,6 +70,19 @@ pub mod identity_files {
     pub const CERTIFICATE: &str = "connector.crt";
     /// The root the agent trusts Chord's servers through.
     pub const TRUST_BUNDLE: &str = "trust-bundle.pem";
+    /// The signed file `chord connector join` left, which `chord connector
+    /// run` with no paths runs from. Replaced by hand when `chord server
+    /// allow` signs a new one.
+    pub const SIGNED_PERMISSIONS: &str = "permissions.signed";
+    /// The connector's name, as `chord server add` gave it, written by
+    /// `chord connector join`. Only words for a person: nothing decides
+    /// anything by it.
+    pub const NAME: &str = "connector.name";
+    /// Where the control plane is, written by `chord connector join` from a
+    /// token, so `chord connector run` with no flags starts the connector.
+    pub const CONTROL_URL: &str = "control.url";
+    /// The private root Chord's servers chain to, when a token carried one.
+    pub const SERVER_ROOT: &str = "server-root.crt";
 }
 
 /// The namespace an identity was issued in, such as `chordnetworks.io`.

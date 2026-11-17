@@ -20,6 +20,8 @@ pub mod fronting;
 pub mod https;
 pub mod identity;
 pub mod identity_secret;
+pub mod join;
+pub mod join_token;
 pub mod local_policy;
 pub mod masque;
 #[cfg(target_os = "linux")]

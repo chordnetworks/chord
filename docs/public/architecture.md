@@ -33,9 +33,22 @@ the relaying, and `chord server` sets it up: `chord server init --address
 <name>` makes, in `/var/lib/chord`, the certificate authority, the relay's
 certificate for the name connectors will dial, and a permissions file for
 the range 100.96.0.0/24 naming no connectors yet, signed. `chord server
-run` then starts the relay from that folder, with no paths to give. Both
-are the certificate tool and the relay as they are; connectors are still
-added with `chord ca`.
+run` then starts the relay from that folder, with no paths to give. `chord
+server add <name>` adds a connector: it gives it its own identity and the
+next free address, appends it to the permissions file without touching
+anything else in it, signs the file again, and writes one file, readable
+only by its owner, to copy to the connector's machine: the connector's
+private key and certificate, the root certificate and the signed file.
+There `chord connector join <file>` checks that the certificate in it
+chains to the root in it and that the machine has not joined already,
+keeps what it holds in `/var/lib/chord/identity`, and starts the
+connector; after that, `chord connector run` alone starts it. The file is
+the connector's identity, so it is deleted on both machines once used.
+`chord server allow <from> <to> --tcp 5432` lets one connector reach
+another, one way: it adds the permission to the file (or the new ports to
+one already there), signs the file again, and says to copy the new signed
+file to the two machines and what to restart. All of these are the
+certificate tool, the relay and the connector as they are.
 
 No packet passes through anything but connectors and relays.
 
@@ -74,9 +87,11 @@ With the hosted control plane, a connector makes its own private key, which
 never leaves it, and trades a one-time token and a signing request for its
 first certificate. It renews over its connection to the control plane half
 way through each certificate's life; a connector can renew only itself. When
-hosting without a control plane, `chord ca issue connector` generates the
-key and writes the identity to the connector's directory instead, and nothing
-renews it.
+hosting without a control plane, `chord ca issue connector` or `chord
+server add` generates the key on the signing machine instead, and nothing
+renews it; `add` hands the identity over in the one file `chord connector
+join` reads, so the key crosses to the connector's machine in whatever way
+the person copies that file.
 
 ## Permissions
 

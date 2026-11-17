@@ -1,5 +1,10 @@
 //! Command-line configuration for the connector's subcommands: the flags of
-//! `chord connector run` and `chord connector uninstall`.
+//! `chord connector run`, `join`, `enroll` and `uninstall`.
+//!
+//! `run` takes its configuration from one of three places: a control plane
+//! (`--control-url`), a signed file (`--configuration`), or, given neither,
+//! what `chord connector join` left in the identity directory: a signed file
+//! from a join file, or where the control plane is from a token.
 //!
 //! Every flag can also be set by a `CHORD_…` environment variable, so the
 //! connector's container image can carry its environment's settings and a
@@ -8,27 +13,58 @@
 //! `uninstall` removes what `run` set up on the machine, and needs only to
 //! know where its state is and what its network device is called.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use chord_common::enrollment::EnrollmentToken;
+use chord_common::identity::identity_files;
 use chord_common::{ConfigError, ConnectorId, HttpsEndpoint, HttpsUrl};
 use clap::Args;
 
 use crate::enroll::EnrollmentRequest;
+use crate::identity::IdentityStore;
 use crate::identity_secret::IdentitySecret;
+use crate::join_token::{JoinToken, saved_control_url};
 use crate::tls::{ClientIdentity, ClientTls, TlsTrust};
+
+/// Where a connector keeps its identity unless told otherwise: beside the
+/// signing machine's own files, if both are on one machine.
+pub const DEFAULT_IDENTITY_DIR: &str = "/var/lib/chord/identity";
+
+/// `chord connector join`'s flags.
+#[derive(Debug, Args)]
+pub struct JoinArgs {
+    /// The file `chord server add` wrote for this connector, such as
+    /// `web-1.join`, or the token the Console shows. A token may come from
+    /// the environment instead, which keeps it out of a process listing.
+    #[arg(
+        value_name = "FILE_OR_TOKEN",
+        env = "CHORD_JOIN_TOKEN",
+        hide_env_values = true
+    )]
+    pub file_or_token: String,
+
+    /// Directory to keep this connector's identity in.
+    #[arg(long, env = "CHORD_IDENTITY_DIR", default_value = DEFAULT_IDENTITY_DIR)]
+    pub identity_dir: PathBuf,
+
+    /// Name of the TUN interface to create.
+    #[arg(long, env = "CHORD_INTERFACE", default_value = "chord0")]
+    pub interface: String,
+
+    /// On Kubernetes: a secret that keeps a copy of the identity, as for
+    /// `run`. Used only when joining with a token.
+    #[arg(long, env = "CHORD_IDENTITY_SECRET")]
+    pub identity_secret: Option<String>,
+}
 
 /// `chord connector run`'s flags, before validation.
 #[derive(Debug, Args)]
 pub struct AgentConfig {
     /// The control gateway, for example `https://control.example`.
     /// It says which relays to use, and renews this connector's certificate.
-    #[arg(
-        long,
-        env = "CHORD_CONTROL_URL",
-        required_unless_present = "configuration",
-        conflicts_with = "configuration"
-    )]
+    /// With neither this nor `--configuration`, the connector runs from what
+    /// `chord connector join` left in the identity directory.
+    #[arg(long, env = "CHORD_CONTROL_URL", conflicts_with = "configuration")]
     control_url: Option<HttpsUrl>,
 
     /// A file `chord ca sign` wrote, to run from instead of a control plane.
@@ -46,7 +82,7 @@ pub struct AgentConfig {
     /// Directory holding this connector's identity: its private key, its
     /// certificate and the trust bundle. On Kubernetes this must be a volume
     /// that survives a restart, or the connector loses its identity with it.
-    #[arg(long, env = "CHORD_IDENTITY_DIR")]
+    #[arg(long, env = "CHORD_IDENTITY_DIR", default_value = DEFAULT_IDENTITY_DIR)]
     identity_dir: PathBuf,
 
     /// On Kubernetes: a secret, in the pod's own namespace, that keeps a
@@ -167,7 +203,7 @@ fn enrollment_request(
 pub struct UninstallArgs {
     /// Directory holding this connector's identity, and the record of what
     /// it set up on the machine.
-    #[arg(long, env = "CHORD_IDENTITY_DIR")]
+    #[arg(long, env = "CHORD_IDENTITY_DIR", default_value = DEFAULT_IDENTITY_DIR)]
     identity_dir: PathBuf,
 
     /// Name of the TUN interface to remove.
@@ -195,20 +231,38 @@ pub struct UninstallConfig {
 impl AgentConfig {
     /// Validates the flags `run` was given.
     pub fn resolve(self) -> Result<ResolvedAgentConfig, ConfigError> {
-        // clap allows exactly one of the two.
-        let source = match (self.control_url, self.configuration) {
-            (Some(url), _) => ConfigurationSource::ControlPlane(url),
-            (None, Some(path)) => ConfigurationSource::SignedFile(path),
-            (None, None) => {
-                return Err(ConfigError::Invalid {
-                    path: "--control-url".to_owned(),
-                    reason: "is required unless --configuration is given".to_owned(),
-                });
+        // clap allows at most one of the two. Each source says whom to
+        // trust when `--ca` does not.
+        let (source, trust_by_default) = match (self.control_url, self.configuration) {
+            (Some(url), _) => (
+                ConfigurationSource::ControlPlane(url),
+                TlsTrust::SystemRoots,
+            ),
+            (None, Some(path)) => (ConfigurationSource::SignedFile(path), TlsTrust::SystemRoots),
+            (None, None) if ResolvedAgentConfig::has_joined(&self.identity_dir) => {
+                let mut joined =
+                    ResolvedAgentConfig::joined(self.identity_dir, self.interface, self.ca);
+                joined.relay_override = self.relay;
+                return Ok(joined);
             }
+            (None, None) => match saved_control_url(&self.identity_dir) {
+                Some(url) => (
+                    ConfigurationSource::ControlPlane(url),
+                    trust_kept_in(&self.identity_dir),
+                ),
+                None => {
+                    return Err(ConfigError::Invalid {
+                        path: self.identity_dir.display().to_string(),
+                        reason: "nothing has joined this machine: join it with \
+                                 `chord connector join <file or token>`, or give --control-url"
+                            .to_owned(),
+                    });
+                }
+            },
         };
         let trust = match self.ca {
             Some(ca) => TlsTrust::CaFile(ca),
-            None => TlsTrust::SystemRoots,
+            None => trust_by_default,
         };
 
         let enrollment = enrollment_request(
@@ -218,15 +272,7 @@ impl AgentConfig {
             &trust,
         )?;
 
-        let identity_secret = self
-            .identity_secret
-            .as_deref()
-            .map(IdentitySecret::new)
-            .transpose()
-            .map_err(|reason| ConfigError::Invalid {
-                path: "--identity-secret".to_owned(),
-                reason,
-            })?;
+        let identity_secret = identity_secret_named(self.identity_secret.as_deref())?;
 
         Ok(ResolvedAgentConfig {
             source,
@@ -241,6 +287,27 @@ impl AgentConfig {
             enrollment,
         })
     }
+}
+
+/// Whom a connector that joined with a token trusts Chord's servers
+/// through: the root the token carried, kept beside the identity, or the
+/// system's roots when it carried none.
+fn trust_kept_in(identity_dir: &Path) -> TlsTrust {
+    let root = identity_dir.join(identity_files::SERVER_ROOT);
+    if root.is_file() {
+        TlsTrust::CaFile(root)
+    } else {
+        TlsTrust::SystemRoots
+    }
+}
+
+fn identity_secret_named(name: Option<&str>) -> Result<Option<IdentitySecret>, ConfigError> {
+    name.map(IdentitySecret::new)
+        .transpose()
+        .map_err(|reason| ConfigError::Invalid {
+            path: "--identity-secret".to_owned(),
+            reason,
+        })
 }
 
 /// Where this connector's signed document comes from.
@@ -272,6 +339,70 @@ pub struct ResolvedAgentConfig {
     /// How to get an identity if `identity_dir` has none. Ignored once the
     /// connector is enrolled.
     pub enrollment: Option<EnrollmentRequest>,
+}
+
+impl ResolvedAgentConfig {
+    /// Whether `chord connector join` left a connector in `identity_dir`:
+    /// an identity, and the signed file beside it.
+    pub fn has_joined(identity_dir: &Path) -> bool {
+        IdentityStore::new(identity_dir).is_enrolled()
+            && identity_dir
+                .join(identity_files::SIGNED_PERMISSIONS)
+                .is_file()
+    }
+
+    /// Running from what `join` left in `identity_dir`: the signed file
+    /// there, and the root there to trust the relay through, unless `ca`
+    /// names another. Nothing enrolls or renews, as with any signed file.
+    pub fn joined(identity_dir: PathBuf, interface_name: String, ca: Option<PathBuf>) -> Self {
+        let trust =
+            TlsTrust::CaFile(ca.unwrap_or_else(|| identity_dir.join(identity_files::TRUST_BUNDLE)));
+        Self {
+            source: ConfigurationSource::SignedFile(
+                identity_dir.join(identity_files::SIGNED_PERMISSIONS),
+            ),
+            relay_override: None,
+            interface_name,
+            tls: ClientTls {
+                trust,
+                identity: ClientIdentity::in_directory(&identity_dir),
+            },
+            identity_dir,
+            identity_secret: None,
+            enrollment: None,
+        }
+    }
+
+    /// Joining with a token: what `run` is given by the four settings the
+    /// token stands for. It enrolls if `identity_dir` holds no identity yet,
+    /// then runs from the control plane, which renews its certificate.
+    pub fn from_token(
+        token: &JoinToken,
+        identity_dir: PathBuf,
+        interface_name: String,
+        identity_secret: Option<&str>,
+    ) -> Result<Self, ConfigError> {
+        let trust = token
+            .server_root_in(&identity_dir)
+            .map_or(TlsTrust::SystemRoots, TlsTrust::CaFile);
+        Ok(Self {
+            source: ConfigurationSource::ControlPlane(token.control_url.clone()),
+            relay_override: None,
+            interface_name,
+            tls: ClientTls {
+                trust: trust.clone(),
+                identity: ClientIdentity::in_directory(&identity_dir),
+            },
+            enrollment: Some(EnrollmentRequest {
+                endpoint: token.enroll_url.resolve()?,
+                connector: token.connector,
+                token: token.secret.clone(),
+                trust,
+            }),
+            identity_secret: identity_secret_named(identity_secret)?,
+            identity_dir,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -388,11 +519,159 @@ mod tests {
             unreachable!("parsed as {parsed:?}");
         };
         assert_eq!(uninstall.resolve().interface_name, "chord0");
+    }
 
+    /// A machine `join` was run on, with the identity directory's files
+    /// present. Their contents are not read until the connector starts.
+    fn joined_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("chord-config-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        IdentityStore::new(&dir)
+            .save("KEY", "CERT", "BUNDLE")
+            .unwrap();
+        std::fs::write(dir.join(identity_files::SIGNED_PERMISSIONS), b"SIGNED").unwrap();
+        dir
+    }
+
+    /// After `join`, `chord connector run` alone runs from what it left:
+    /// the signed file, and the root to trust the relay through.
+    #[test]
+    fn run_with_no_paths_runs_from_what_join_left() {
+        let dir = joined_dir("joined");
+        let config = run_flags(&["--identity-dir", dir.to_str().unwrap()])
+            .unwrap()
+            .resolve()
+            .unwrap();
+        assert!(matches!(
+            config.source,
+            ConfigurationSource::SignedFile(ref path) if *path == dir.join("permissions.signed")
+        ));
+        assert!(matches!(
+            config.tls.trust,
+            TlsTrust::CaFile(ref path) if *path == dir.join("trust-bundle.pem")
+        ));
+        assert!(config.enrollment.is_none());
+    }
+
+    #[test]
+    fn run_with_nothing_joined_says_to_join() {
+        let dir = std::env::temp_dir().join(format!("chord-config-{}-empty", std::process::id()));
+        let error = run_flags(&["--identity-dir", dir.to_str().unwrap()])
+            .unwrap()
+            .resolve()
+            .unwrap_err()
+            .to_string();
         assert!(
-            run_flags(&["--identity-dir", "/var/lib/chord"]).is_err(),
-            "running still needs a control URL"
+            error.contains("chord connector join <file or token>"),
+            "{error}"
         );
+        assert!(error.contains("--control-url"), "{error}");
+    }
+
+    /// A hosted connector always gives its control URL, so what `join` may
+    /// have left never changes where its configuration comes from.
+    #[test]
+    fn a_control_url_wins_over_what_join_left() {
+        let dir = joined_dir("hosted");
+        let config = run_flags(&[
+            "--control-url",
+            "https://control.example",
+            "--identity-dir",
+            dir.to_str().unwrap(),
+        ])
+        .unwrap()
+        .resolve()
+        .unwrap();
+        assert!(matches!(
+            config.source,
+            ConfigurationSource::ControlPlane(_)
+        ));
+        assert!(matches!(config.tls.trust, TlsTrust::SystemRoots));
+    }
+
+    /// After `join` with a token, `chord connector run` alone runs from the
+    /// control plane it named, trusting the root it carried.
+    #[test]
+    fn run_with_no_flags_runs_from_what_a_token_join_left() {
+        let dir = std::env::temp_dir().join(format!("chord-config-{}-token", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(identity_files::CONTROL_URL),
+            "https://control.example:8445\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join(identity_files::SERVER_ROOT), "ROOT").unwrap();
+        let config = run_flags(&["--identity-dir", dir.to_str().unwrap()])
+            .unwrap()
+            .resolve()
+            .unwrap();
+        assert!(matches!(
+            config.source,
+            ConfigurationSource::ControlPlane(ref url) if url.to_string() == "https://control.example:8445"
+        ));
+        assert!(matches!(
+            config.tls.trust,
+            TlsTrust::CaFile(ref path) if *path == dir.join("server-root.crt")
+        ));
+        assert!(config.enrollment.is_none());
+    }
+
+    #[test]
+    fn a_token_join_without_a_root_trusts_the_system() {
+        let dir = std::env::temp_dir().join(format!("chord-config-{}-public", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(identity_files::CONTROL_URL),
+            "https://control.example\n",
+        )
+        .unwrap();
+        let config = run_flags(&["--identity-dir", dir.to_str().unwrap()])
+            .unwrap()
+            .resolve()
+            .unwrap();
+        assert!(matches!(
+            config.source,
+            ConfigurationSource::ControlPlane(_)
+        ));
+        assert!(matches!(config.tls.trust, TlsTrust::SystemRoots));
+    }
+
+    /// A token stands for the four settings `run` enrolls with.
+    #[test]
+    fn a_token_join_is_run_with_an_enrollment() {
+        let json = r#"{"connector":"00000000-0000-4000-8000-00000000000a","name":"web-1","token":"chord_et_0","enroll":"https://127.0.0.1:8443","control":"https://127.0.0.1:8445"}"#;
+        let text = format!(
+            "{}{}",
+            crate::join_token::PREFIX,
+            boring::base64::encode_block(json.as_bytes())
+        );
+        let token = JoinToken::from_text(&text).unwrap();
+        let config = ResolvedAgentConfig::from_token(
+            &token,
+            PathBuf::from("/var/lib/chord/identity"),
+            "chord0".to_owned(),
+            None,
+        )
+        .unwrap();
+        assert!(matches!(
+            config.source,
+            ConfigurationSource::ControlPlane(ref url) if url.to_string() == "https://127.0.0.1:8445"
+        ));
+        let enrollment = config.enrollment.unwrap();
+        assert_eq!(enrollment.connector, token.connector);
+        assert_eq!(enrollment.token.expose(), "chord_et_0");
+        assert!(matches!(config.tls.trust, TlsTrust::SystemRoots));
+    }
+
+    #[test]
+    fn the_identity_directory_defaults_to_var_lib_chord_identity() {
+        let config = run_flags(&["--control-url", "https://control.example"])
+            .unwrap()
+            .resolve()
+            .unwrap();
+        assert_eq!(config.identity_dir, Path::new("/var/lib/chord/identity"));
     }
 
     fn enroll_flags(args: &[&str]) -> EnrollConfig {

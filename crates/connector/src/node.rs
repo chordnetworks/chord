@@ -755,7 +755,7 @@ fn move_retry_interval() -> tokio::time::Interval {
 /// On Kubernetes, a pod moved to another node starts with an empty folder,
 /// and its identity is in the secret. Restored before enrolling, it is not
 /// enrolled again, which its spent token could not do anyway.
-async fn restore_identity(
+pub(crate) async fn restore_identity(
     config: &ResolvedAgentConfig,
     identity: &IdentityStore,
 ) -> Result<(), NodeError> {

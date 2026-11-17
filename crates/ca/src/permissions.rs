@@ -295,8 +295,9 @@ impl PermissionsFile {
     }
 }
 
-/// `5432` or `8000-8099`.
-fn port_range(text: &str) -> Result<PortRange, String> {
+/// `5432` or `8000-8099`. Public so `chord server allow` reads a port from
+/// its command line exactly as this file's `ports` are read.
+pub fn port_range(text: &str) -> Result<PortRange, String> {
     let port = |part: &str| {
         part.trim()
             .parse::<u16>()
