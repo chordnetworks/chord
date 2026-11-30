@@ -5,7 +5,9 @@
 //! chord server init --address relay.example.com
 //! chord server run
 //! chord server add web-1
+//! chord server add db-1 --ssh db-1
 //! chord server allow web-1 db-1 --tcp 5432
+//! chord server port app-1 15432 10.0.5.20:5432
 //! ```
 //!
 //! `init` makes, in one folder, everything a relay running from a signed
@@ -15,7 +17,8 @@
 //! folder. `add` gives a connector an identity and the lowest free address,
 //! appends it to the permissions file and signs the file again. `allow`
 //! appends a permission, or more ports to one already there, and signs the
-//! file again. Each is a short sequence over `chord-ca` and `chord-relay`
+//! file again. `port` appends a port for a connector in proxy mode to
+//! listen on, and signs the file again. Each is a short sequence over `chord-ca` and `chord-relay`
 //! and does nothing those cannot, so the folder is one that `chord ca …
 //! --dir` and `chord relay run` read flag for flag, and every check of a
 //! permission is the `ca` crate's.
@@ -24,22 +27,33 @@
 //! connector's `identity/` when the same machine runs one, and `connectors/`,
 //! where `add` writes one file per connector, `<name>.join`, for the person
 //! to copy to its machine and join with `chord connector join`. `permissions.toml` stays the one record of connectors and
-//! permissions: `add` and `allow` append to it, and `allow` otherwise
+//! permissions: `add`, `allow` and `port` append to it, and `allow` otherwise
 //! changes only the value of one permission's `ports`, so every other line
 //! a person wrote stays as it was.
+//!
+//! `add --ssh <destination>` does the connector's side too, over the
+//! person's own `ssh` (see `ssh.rs`): it joins it on that machine from the
+//! file held in memory, so the file is written on neither, and makes it a
+//! service. The destination is kept on the connector's entry, so `allow`
+//! and `port` then put each new signed file in place there themselves and
+//! restart the connector; a connector without one is still told what to
+//! copy.
 
 use std::ffi::OsString;
+use std::fmt::Write as _;
+use std::io::Write as _;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use boring::x509::X509;
-use chord_ca::permissions::{Compiled, PermissionsFile, port_range};
+use chord_ca::permissions::{Compiled, CompiledConnector, PermissionsFile, port_entry, port_range};
 use chord_ca::{DEV_CA_LIFETIME, DevPki, DevPkiOptions, pki_files};
 use chord_common::identity::identity_files;
 use chord_common::{
-    ConnectorId, Grant, GrantProtocol, HttpsUrl, OverlayAddress, OverlayNetwork, OverlayNetworkId,
-    PortRange, RelayName, TrustDomain,
+    ConnectorId, ConnectorPolicy, Grant, GrantProtocol, HttpsUrl, OverlayAddress, OverlayNetwork,
+    OverlayNetworkId, Port, PortRange, RelayName, TrustDomain,
 };
 use chord_connector::config::DEFAULT_IDENTITY_DIR;
 use chord_connector::join::Joining;
@@ -47,6 +61,8 @@ use clap::{Args, Parser, Subcommand};
 use ipnet::Ipv4Net;
 use serde::Deserialize;
 use uuid::Uuid;
+
+use crate::ssh::{Remote, SERVICE, SERVICE_UNIT_PATH, service_unit, shell_word};
 
 /// Beside the connector's default identity directory, `/var/lib/chord/identity`.
 const DEFAULT_DIR: &str = "/var/lib/chord";
@@ -64,6 +80,23 @@ const SIGNED_FILE: &str = "permissions.signed";
 
 /// Where `add` writes each connector's file, inside the server's folder.
 const CONNECTORS_DIR: &str = "connectors";
+
+/// What the connector logs once its tunnel is up, in `chord-connector`'s
+/// `node.rs`: the line a person waits for in its log.
+const TUNNEL_UP: &str = "forwarding packets";
+
+/// How long `add --ssh` waits for a connector to connect, and how often it
+/// looks.
+#[derive(Debug, Clone, Copy)]
+struct Wait {
+    tries: u32,
+    every: Duration,
+}
+
+const CONNECT_WAIT: Wait = Wait {
+    tries: 30,
+    every: Duration::from_secs(2),
+};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -101,6 +134,15 @@ enum Action {
     Add {
         /// What to call the connector, such as web-1. Permissions name it.
         name: String,
+        /// What you give ssh to reach the connector's machine, such as web-1
+        /// or admin@192.0.2.20. Chord then joins it there and makes it a
+        /// service, over your own ssh, and later puts each new signed file
+        /// in place there. The machine needs chord installed already.
+        #[arg(long, value_name = "DESTINATION")]
+        ssh: Option<String>,
+        /// With --ssh: do not ask before changing the machine.
+        #[arg(long, requires = "ssh")]
+        yes: bool,
     },
 
     /// Let one connector reach another, one way: the permission added to
@@ -117,6 +159,22 @@ enum Action {
         /// 10.0.5.0/24, reached through it in place of the connector itself.
         #[arg(long, value_name = "RANGE")]
         behind: Option<String>,
+    },
+
+    /// Give a connector in proxy mode a local port that stands for a host
+    /// and port: the port added to permissions.toml and the file signed
+    /// again. A port permits nothing; a permission must still cover the
+    /// host.
+    Port {
+        /// The connector that listens, such as app-1.
+        connector: String,
+        /// The port it listens on, such as 15432, or a run such as 9000-9009.
+        local: String,
+        /// The host and port it stands for, such as 10.0.5.20:5432. For a
+        /// run of ports, the host alone: each port goes to the same port
+        /// there.
+        #[arg(value_name = "ADDRESS[:PORT]")]
+        to: String,
     },
 }
 
@@ -197,8 +255,29 @@ pub async fn run(args: Vec<OsString>) -> Result<()> {
             Ok(())
         }
         Action::Run => run_relay(&command.dir).await,
-        Action::Add { name } => {
+        Action::Add {
+            name,
+            ssh: None,
+            yes: _,
+        } => {
             print!("{}", add(&command.dir, &name)?);
+            Ok(())
+        }
+        Action::Add {
+            name,
+            ssh: Some(destination),
+            yes,
+        } => {
+            let remote = Remote::new(&destination);
+            let asked = if yes {
+                None
+            } else {
+                Some(confirmed as fn() -> Result<bool>)
+            };
+            print!(
+                "{}",
+                add_over_ssh(&command.dir, &name, &remote, asked, CONNECT_WAIT)?
+            );
             Ok(())
         }
         Action::Allow {
@@ -215,7 +294,18 @@ pub async fn run(args: Vec<OsString>) -> Result<()> {
                 ports: ports.map(split_ports).unwrap_or_default(),
                 behind,
             };
-            print!("{}", allow(&command.dir, &new)?);
+            print!("{}", allow(&command.dir, &new, &Remote::new)?);
+            Ok(())
+        }
+        Action::Port {
+            connector,
+            local,
+            to,
+        } => {
+            print!(
+                "{}",
+                port(&command.dir, &connector, &local, &to, &Remote::new)?
+            );
             Ok(())
         }
     }
@@ -311,6 +401,70 @@ async fn run_relay(dir: &Path) -> Result<()> {
 /// Everything that can refuse is checked, and the new file signed in memory,
 /// before anything is written, so a refusal changes nothing.
 fn add(dir: &Path, name: &str) -> Result<String> {
+    let file = join_file(dir, name);
+    let new = new_connector(dir, name, None)?;
+    if file.exists() {
+        bail!(
+            "{} already exists, so nothing was changed. If an earlier add stopped part way, remove it and run add again.",
+            file.display()
+        );
+    }
+
+    // The connector's file first and the permissions file last, so a
+    // failure part way leaves the permissions file as it was, and the file
+    // left behind is refused above with what to do.
+    write_join_file(dir, &file, &new.joining)?;
+    replace(&dir.join(SIGNED_FILE), &new.signed)?;
+    replace(&dir.join(PERMISSIONS_FILE), new.text.as_bytes())?;
+
+    Ok(format!(
+        "{added}\
+         \n\
+         Everything {name} needs to join is in this one file. It holds {name}'s private key, so copy it to {name} only by a way you trust:\n  \
+         {file}\n\
+         \n\
+         The relay admits {name} as soon as the file is signed, so there is nothing to restart. On {name}, wherever you copied the file to:\n  \
+         sudo chord connector join {name}.join\n\
+         \n\
+         Once {name} has joined, delete the file on both machines.\n\
+         \n\
+         {reaches_nothing}",
+        added = added_words(&new),
+        reaches_nothing = reaches_nothing(name),
+        file = file.display(),
+    ))
+}
+
+/// A connector ready to add: every refusal checked, its identity issued and
+/// the file signed with it, all in memory, with nothing yet written.
+struct NewConnector {
+    name: String,
+    address: OverlayAddress,
+    /// `permissions.toml` with the connector appended.
+    text: String,
+    signed: Vec<u8>,
+    joining: Joining,
+}
+
+/// The first two lines `add` says, with or without `--ssh`.
+fn added_words(new: &NewConnector) -> String {
+    format!(
+        "{name} is added: it has its own identity, and is at {address} inside Chord.\n\
+         {PERMISSIONS_FILE} names it, and is signed again into {SIGNED_FILE} (lasts a year).\n",
+        name = new.name,
+        address = new.address,
+    )
+}
+
+fn reaches_nothing(name: &str) -> String {
+    format!(
+        "{name} can reach nothing, and nothing can reach it, until a permission in {PERMISSIONS_FILE} says so.\n"
+    )
+}
+
+/// Everything `add` checks, issues and signs before it writes, for the
+/// connector `name` reached at `ssh`, if it is.
+fn new_connector(dir: &Path, name: &str, ssh: Option<&str>) -> Result<NewConnector> {
     let permissions_path = dir.join(PERMISSIONS_FILE);
     check_set_up(dir)?;
     check_name(name)?;
@@ -323,13 +477,6 @@ fn add(dir: &Path, name: &str) -> Result<String> {
         bail!(
             "{name} already exists in {}, so nothing was changed.",
             permissions_path.display()
-        );
-    }
-    let file = join_file(dir, name);
-    if file.exists() {
-        bail!(
-            "{} already exists, so nothing was changed. If an earlier add stopped part way, remove it and run add again.",
-            file.display()
         );
     }
     let used: Vec<OverlayAddress> = compiled
@@ -345,36 +492,241 @@ fn add(dir: &Path, name: &str) -> Result<String> {
 
     let relay = relay_url(dir)?;
     let id = ConnectorId::from_uuid(random_uuid("the connector's id")?);
-    let added = with_connector(&text, name, id, address, &relay);
+    let added = with_connector(&text, name, id, address, &relay, ssh);
     let added_compiled = PermissionsFile::parse(&added)
         .and_then(|file| file.compile())
         .context("check the permissions file with the connector added")?;
     let trust_domain = TrustDomain::parse(TrustDomain::DEVELOPMENT)?;
     let signed = chord_ca::sign::sign(dir, trust_domain.clone(), &added_compiled, DEV_CA_LIFETIME)
         .context("sign the permissions file")?;
+    let joining = joining_for(dir, name, id, trust_domain, &signed)?;
+    Ok(NewConnector {
+        name: name.to_owned(),
+        address,
+        text: added,
+        signed,
+        joining,
+    })
+}
 
-    // The connector's file first and the permissions file last, so a
-    // failure part way leaves the permissions file as it was, and the file
-    // left behind is refused above with what to do.
-    write_join_file(dir, &file, name, id, trust_domain, &signed)?;
-    replace(&dir.join(SIGNED_FILE), &signed)?;
-    replace(&permissions_path, added.as_bytes())?;
+/// Adds the connector `name` as `add` does, then joins it on the machine
+/// `remote` reaches and makes it a service there, and returns what to tell
+/// the person who asked. `ask`, when given, asks before the machine is
+/// changed.
+///
+/// Its join file is held in memory and streamed to `join` on the machine,
+/// so it is written on neither. Until the machine has joined and started
+/// the service, a failure puts the permissions file and the signed file
+/// back as they were, so the same command can be run again.
+fn add_over_ssh(
+    dir: &Path,
+    name: &str,
+    remote: &Remote,
+    ask: Option<fn() -> Result<bool>>,
+    wait: Wait,
+) -> Result<String> {
+    let destination = remote.destination();
+    let again = with_dir(&format!("chord server add {name} --ssh {destination}"), dir);
+    let new = new_connector(dir, name, Some(destination))?;
 
+    let installed = remote
+        .run("check chord is installed", "chord version")
+        .and_then(|_| remote.run("find chord", "command -v chord"));
+    let chord = match installed {
+        Ok(path) if !path.trim().is_empty() => path.trim().to_owned(),
+        failed => {
+            let why = failed
+                .err()
+                .map(|error| format!("{error:#}\n"))
+                .unwrap_or_default();
+            bail!(
+                "{why}chord must be installed on {destination} before {name} can join there, so nothing was changed. Install it there as the quickstart says, then run {again}"
+            );
+        }
+    };
+
+    println!("{}", what_will_happen(destination, name));
+    if let Some(ask) = ask
+        && !ask()?
+    {
+        return Ok("Nothing was changed.\n".to_owned());
+    }
+
+    let before = Before::of(dir)?;
+    replace(&dir.join(SIGNED_FILE), &new.signed)?;
+    replace(&dir.join(PERMISSIONS_FILE), new.text.as_bytes())?;
+
+    let sent = remote.upload(&[
+        ("the join file", new.joining.to_text().as_bytes()),
+        ("the service's unit", service_unit(&chord).as_bytes()),
+    ]);
+    let files = match sent {
+        Ok(files) => files,
+        Err(error) => {
+            return Err(before.put_back(
+                dir,
+                &error,
+                &format!("Nothing was changed on {destination}. Run {again} once that is fixed."),
+            ));
+        }
+    };
+    // `join -` reads the file on standard input, so it does not tell the
+    // person to delete a file this same command removes.
+    let script = format!(
+        "{chord} connector join - --no-start < \"$1\" \
+         && install -m 644 \"$2\" {SERVICE_UNIT_PATH} \
+         && systemctl daemon-reload \
+         && systemctl enable --now {SERVICE}",
+        chord = shell_word(&chord),
+    );
+    if let Err(error) = remote.as_root(
+        &format!("join as {name}, and start it as the {SERVICE} service"),
+        &script,
+        &files,
+    ) {
+        return Err(before.put_back(
+            dir,
+            &error,
+            &format!(
+                "If {name} joined before the step failed, its identity is in {DEFAULT_IDENTITY_DIR} on {destination}: remove it with sudo rm -r {DEFAULT_IDENTITY_DIR}, then run {again}. Otherwise nothing was changed there; run {again} once that is fixed."
+            ),
+        ));
+    }
+
+    let connected = if has_connected(remote, wait) {
+        format!("{name} is connected.\n")
+    } else {
+        format!(
+            "{name} is set up and started, but has not connected yet. On {destination}: journalctl -u {SERVICE}\n"
+        )
+    };
     Ok(format!(
-        "{name} is added: it has its own identity, and is at {address} inside Chord.\n\
-         {PERMISSIONS_FILE} names it, and is signed again into {SIGNED_FILE} (lasts a year).\n\
+        "{added}\
          \n\
-         Everything {name} needs to join is in this one file. It holds {name}'s private key, so copy it to {name} only by a way you trust:\n  \
-         {file}\n\
+         {name} has joined on {destination}, and runs there as the {SERVICE} service, which starts it again on every boot. Nothing was left on either machine to delete.\n\
          \n\
-         Restart the relay, so it admits {name}. Then, on {name}, wherever you copied the file to:\n  \
-         sudo chord connector join {name}.join\n\
+         {reaches_nothing}\
          \n\
-         Once {name} has joined, delete the file on both machines.\n\
-         \n\
-         {name} can reach nothing, and nothing can reach it, until a permission in {PERMISSIONS_FILE} says so.\n",
-        file = file.display(),
+         {connected}",
+        added = added_words(&new),
+        reaches_nothing = reaches_nothing(name),
     ))
+}
+
+/// What `add --ssh` says it will do on the machine, before asking.
+fn what_will_happen(destination: &str, name: &str) -> String {
+    format!(
+        "On {destination}, {name} will join and the {SERVICE} service will be installed, to start {name} now and on every boot. Its private key goes over ssh into a file only you can read there, which is removed again in the same command. sudo may ask for your password; twice if your login cannot read the machine's journal."
+    )
+}
+
+/// "Continue? [y/N]", answered at the terminal.
+fn confirmed() -> Result<bool> {
+    print!("Continue? [y/N] ");
+    std::io::stdout()
+        .flush()
+        .context("ask whether to continue")?;
+    let mut answer = String::new();
+    std::io::stdin()
+        .read_line(&mut answer)
+        .context("read the answer")?;
+    Ok(matches!(
+        answer.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes"
+    ))
+}
+
+/// The two files `add` changes, as they were before it changed them.
+struct Before {
+    permissions: Vec<u8>,
+    signed: Vec<u8>,
+}
+
+impl Before {
+    fn of(dir: &Path) -> Result<Self> {
+        let read = |file: &str| {
+            let path = dir.join(file);
+            std::fs::read(&path).with_context(|| format!("read {}", path.display()))
+        };
+        Ok(Self {
+            permissions: read(PERMISSIONS_FILE)?,
+            signed: read(SIGNED_FILE)?,
+        })
+    }
+
+    /// Writes both files back, and says why with `error`, that they are as
+    /// they were, and `then`.
+    fn put_back(&self, dir: &Path, error: &anyhow::Error, then: &str) -> anyhow::Error {
+        let restored = replace(&dir.join(SIGNED_FILE), &self.signed)
+            .and_then(|()| replace(&dir.join(PERMISSIONS_FILE), &self.permissions));
+        match restored {
+            Ok(()) => anyhow!(
+                "{error:#}\n{PERMISSIONS_FILE} and {SIGNED_FILE} are as they were before. {then}"
+            ),
+            Err(restoring) => anyhow!(
+                "{error:#}\nPutting {PERMISSIONS_FILE} and {SIGNED_FILE} back as they were failed too: {restoring:#}"
+            ),
+        }
+    }
+}
+
+/// Whether the connector on the machine `remote` reaches logs its tunnel up
+/// within `wait`. A question failing counts as not yet: the person is told
+/// how to look, and nothing is undone.
+///
+/// The log is read as the login first. A login that may not read the
+/// system's log is told so by `journalctl`, and then the whole wait runs on
+/// the machine under one `sudo`, so it asks for a password once.
+fn has_connected(remote: &Remote, wait: Wait) -> bool {
+    println!("{}: wait for it to connect…", remote.destination());
+    let is_active = format!("systemctl is-active {SERVICE}");
+    // Its notices about what it may not read go to standard error, and a
+    // refusal must not end the wait as a failed step would.
+    let log = format!("journalctl -u {SERVICE} -o cat --since -5min 2>&1; true");
+    for attempt in 0..wait.tries {
+        if attempt > 0 {
+            std::thread::sleep(wait.every);
+        }
+        let Ok(read) = remote.ask("read its log", &log) else {
+            continue;
+        };
+        if needs_root_to_read(&read) {
+            return has_connected_as_root(remote, wait);
+        }
+        let running = remote
+            .ask("is it running", &is_active)
+            .is_ok_and(|said| said.trim() == "active");
+        if running && read.contains(TUNNEL_UP) {
+            return true;
+        }
+    }
+    false
+}
+
+/// What `journalctl` says when the login may not read the system's log.
+fn needs_root_to_read(log: &str) -> bool {
+    [
+        "insufficient permissions",
+        "No journal files",
+        "not seeing messages from other users",
+    ]
+    .iter()
+    .any(|notice| log.contains(notice))
+}
+
+/// [`has_connected`]'s wait, run on the machine as root in one command.
+fn has_connected_as_root(remote: &Remote, wait: Wait) -> bool {
+    let script = format!(
+        "i=0; while [ \"$i\" -lt {tries} ]; do \
+         journalctl -u {SERVICE} -o cat --since -5min | grep -q -F {line} && exit 0; \
+         i=$((i + 1)); sleep {every}; done; exit 1",
+        tries = wait.tries,
+        line = shell_word(TUNNEL_UP),
+        every = wait.every.as_secs(),
+    );
+    remote
+        .as_root("read its log as root, until it connects", &script, &[])
+        .is_ok()
 }
 
 /// Where `add` writes the one file a connector joins with.
@@ -414,13 +766,14 @@ fn compile_as_it_stands(dir: &Path, command: &str) -> Result<(String, Compiled)>
 }
 
 /// Lets `new.from` reach `new.to`, and returns what to tell the person who
-/// asked.
+/// asked. Each end added with `--ssh` gets the new signed file put in place
+/// over `reach`, and is restarted.
 ///
 /// As in `add`, everything that can refuse is checked, and the new file
 /// signed in memory, before anything is written, so a refusal changes
 /// nothing. A permission already as wide as asked is said so, with nothing
 /// written: what was asked for is already true.
-fn allow(dir: &Path, new: &NewPermission) -> Result<String> {
+fn allow(dir: &Path, new: &NewPermission, reach: &dyn Fn(&str) -> Remote) -> Result<String> {
     check_set_up(dir)?;
     let (text, compiled) = compile_as_it_stands(dir, "chord server allow")?;
     let permissions_path = dir.join(PERMISSIONS_FILE);
@@ -510,7 +863,227 @@ fn allow(dir: &Path, new: &NewPermission) -> Result<String> {
     replace(&dir.join(SIGNED_FILE), &signed).with_context(again)?;
     replace(&permissions_path, changed_text.as_bytes()).with_context(again)?;
 
-    Ok(now_allowed(dir, new, &reached, &grant))
+    let delivered = [from, to].map(|end| (end.name.as_str(), deliver(end, &signed, reach)));
+    Ok(now_allowed(dir, new, &reached, &grant, &delivered))
+}
+
+/// Gives `connector` the local port `local`, standing for `to`, and returns
+/// what to tell the person who asked. A connector added with `--ssh` gets
+/// the new signed file put in place over `reach`, and is restarted.
+///
+/// As in `allow`, everything that can refuse is checked, and the new file
+/// signed in memory, before anything is written, so a refusal changes
+/// nothing. A port already there is said so, with nothing written.
+fn port(
+    dir: &Path,
+    connector: &str,
+    local: &str,
+    to: &str,
+    reach: &dyn Fn(&str) -> Remote,
+) -> Result<String> {
+    check_set_up(dir)?;
+    let (text, compiled) = compile_as_it_stands(dir, "chord server port")?;
+    let permissions_path = dir.join(PERMISSIONS_FILE);
+    let Some(listening) = compiled
+        .connectors
+        .iter()
+        .find(|named| named.name == connector)
+    else {
+        bail!(
+            "{connector} is not a connector in {}, so nothing was changed. Add it first with: {}",
+            permissions_path.display(),
+            with_dir(&format!("chord server add {connector}"), dir)
+        );
+    };
+    let new = port_entry(local, to)
+        .map_err(|error| anyhow!("{local} {to}: {error}, so nothing was changed."))?;
+    if listening.ports.contains(&new) {
+        return Ok(format!(
+            "{connector} already has the port {new}, so nothing was changed.\n"
+        ));
+    }
+
+    let changed_text = with_port(&text, connector, local, to);
+    let changed = PermissionsFile::parse(&changed_text)
+        .and_then(|file| file.compile())
+        .map_err(|error| anyhow!("{error}, so nothing was changed."))?;
+    let trust_domain = TrustDomain::parse(TrustDomain::DEVELOPMENT)?;
+    let signed = chord_ca::sign::sign(dir, trust_domain, &changed, DEV_CA_LIFETIME)
+        .context("sign the permissions file")?;
+
+    let again = || {
+        format!(
+            "{PERMISSIONS_FILE} was not changed, so run {} again",
+            with_dir(&format!("chord server port {connector} {local} {to}"), dir)
+        )
+    };
+    replace(&dir.join(SIGNED_FILE), &signed).with_context(again)?;
+    replace(&permissions_path, changed_text.as_bytes()).with_context(again)?;
+
+    let delivered = [(connector, deliver(listening, &signed, reach))];
+    Ok(now_listening(
+        dir,
+        connector,
+        &new,
+        &listening.policy,
+        &delivered,
+    ))
+}
+
+/// What became of the new signed file for one connector that needs it.
+enum Delivery {
+    /// Put in place over `ssh`, and the connector restarted.
+    InPlace,
+    /// Its entry has no `ssh`, so the person copies the file.
+    ByHand,
+    /// `ssh` failed, for the reason given.
+    Failed(String),
+}
+
+/// Puts `signed` in place on `connector`'s machine and restarts it there,
+/// if its entry says how to reach it.
+fn deliver(
+    connector: &CompiledConnector,
+    signed: &[u8],
+    reach: &dyn Fn(&str) -> Remote,
+) -> Delivery {
+    let Some(destination) = &connector.ssh else {
+        return Delivery::ByHand;
+    };
+    let remote = reach(destination);
+    let put = remote
+        .upload(&[("the new signed file", signed)])
+        .and_then(|files| {
+            remote.as_root(
+                &format!("put it in place and restart {}", connector.name),
+                &format!(
+                    "install -m 600 \"$1\" {} && systemctl restart {SERVICE}",
+                    shell_word(&joined_signed_file())
+                ),
+                &files,
+            )
+        });
+    match put {
+        Ok(_) => Delivery::InPlace,
+        Err(error) => Delivery::Failed(format!("{error:#}")),
+    }
+}
+
+/// Where `join` keeps the signed file on a connector's machine.
+fn joined_signed_file() -> String {
+    Path::new(DEFAULT_IDENTITY_DIR)
+        .join(identity_files::SIGNED_PERMISSIONS)
+        .display()
+        .to_string()
+}
+
+/// What happened to the new signed file on each connector that needs it: a
+/// line for each one it was put in place on or failed for, then what to copy
+/// and restart by hand for the rest.
+fn deliveries_in_words(dir: &Path, delivered: &[(&str, Delivery)]) -> String {
+    let signed = dir.join(SIGNED_FILE);
+    let signed = signed.display();
+    let joined = joined_signed_file();
+    let mut words = String::new();
+    let mut by_hand = Vec::new();
+    for (name, delivery) in delivered {
+        match delivery {
+            Delivery::InPlace => {
+                let _ = writeln!(
+                    words,
+                    "{name}: the new file is in place and it has restarted."
+                );
+            }
+            Delivery::Failed(why) => {
+                let _ = writeln!(
+                    words,
+                    "{why}\n{name}: the new file is signed all the same, so copy {signed} to {joined} on {name} by hand, then restart {name}."
+                );
+            }
+            Delivery::ByHand => by_hand.push(*name),
+        }
+    }
+    let names = by_hand.join(" and ");
+    let (needs, machines) = match by_hand.len() {
+        0 => return words,
+        1 => ("needs", "its machine"),
+        _ => ("each need", "each of their machines"),
+    };
+    if !words.is_empty() {
+        words.push('\n');
+    }
+    let _ = write!(
+        words,
+        "{names} {needs} the new signed file. Copy\n  \
+         {signed}\n\
+         to this place on {machines}:\n  \
+         {joined}\n\
+         \n\
+         Then restart {names}.\n"
+    );
+    words
+}
+
+/// What `port` says once the port is signed: what it stands for, whether a
+/// permission covers the host yet, and where the connector's new signed file
+/// went or must go.
+fn now_listening(
+    dir: &Path,
+    connector: &str,
+    new: &Port,
+    policy: &ConnectorPolicy,
+    delivered: &[(&str, Delivery)],
+) -> String {
+    let host = host_in_words(new);
+    let carries = if permits(policy, new) {
+        format!(
+            "A permission from {connector} covers {host}, so the port carries connections once {connector} restarts."
+        )
+    } else {
+        format!("It carries nothing until a permission from {connector} covers {host}.")
+    };
+    format!(
+        "{connector} has the port {local}, which stands for {host}.\n\
+         {carries}\n\
+         {PERMISSIONS_FILE} has it, and is signed again into {SIGNED_FILE} (lasts a year).\n\
+         \n\
+         {deliveries}",
+        local = new.local(),
+        deliveries = deliveries_in_words(dir, delivered),
+    )
+}
+
+/// "10.0.5.21:5432", or "10.0.5.30 on ports 9000 to 9009" for a run.
+fn host_in_words(port: &Port) -> String {
+    let local = port.local();
+    if local.first() == local.last() {
+        format!("{}:{}", port.address(), port.port())
+    } else {
+        format!(
+            "{} on ports {} to {}",
+            port.address(),
+            local.first(),
+            local.last()
+        )
+    }
+}
+
+/// Whether `policy` lets its connector open a TCP connection to every host
+/// port `port` stands for. A port carries only TCP.
+fn permits(policy: &ConnectorPolicy, port: &Port) -> bool {
+    let local = port.local();
+    let last_on_host = port.port().checked_add(local.last() - local.first());
+    let Some(Ok(on_host)) = last_on_host.map(|last| PortRange::new(port.port(), last)) else {
+        return false;
+    };
+    policy.may_reach().iter().any(|grant| {
+        let reaches_host = match grant.range_behind() {
+            Some(range) => range.contains(&port.address()),
+            None => grant.address().as_ipv4() == port.address(),
+        };
+        let carries_tcp = matches!(grant.protocol(), GrantProtocol::Tcp | GrantProtocol::Any);
+        reaches_host && carries_tcp && covers(grant.ports(), &[on_host])
+    })
 }
 
 /// `text` with the ports `asked` for added to the permission `new` names,
@@ -552,27 +1125,25 @@ fn with_more_ports(
 }
 
 /// What `allow` says once the permission is signed: what is now allowed,
-/// that it is one way, where each end's new signed file is, and what to
-/// restart.
-fn now_allowed(dir: &Path, new: &NewPermission, reached: &str, grant: &Grant) -> String {
+/// that it is one way, and where each end's new signed file went or must
+/// go.
+fn now_allowed(
+    dir: &Path,
+    new: &NewPermission,
+    reached: &str,
+    grant: &Grant,
+    delivered: &[(&str, Delivery)],
+) -> String {
     format!(
         "{from} may now reach {reached} {words}.\n\
          This is one way: {to} cannot reach {from} by it.\n\
          {PERMISSIONS_FILE} has it, and is signed again into {SIGNED_FILE} (lasts a year).\n\
          \n\
-         {from} and {to} each need the new signed file. Copy\n  \
-         {signed}\n\
-         to this place on each of their machines:\n  \
-         {joined}\n\
-         \n\
-         Then restart the relay, and then {from} and {to}.\n",
+         {deliveries}",
         from = new.from,
         to = new.to,
         words = in_words(new.protocol, grant.ports()),
-        signed = dir.join(SIGNED_FILE).display(),
-        joined = Path::new(DEFAULT_IDENTITY_DIR)
-            .join(identity_files::SIGNED_PERMISSIONS)
-            .display(),
+        deliveries = deliveries_in_words(dir, delivered),
     )
 }
 
@@ -646,32 +1217,34 @@ fn in_words(protocol: GrantProtocol, ports: &[PortRange]) -> String {
     }
 }
 
-/// What `chord connector join` reads, in one file only its owner can read:
-/// the connector's identity, the root certificate, and the signed file. The
-/// identity is issued straight into the file, so its private key is written
-/// nowhere else on this machine.
-fn write_join_file(
+/// What `chord connector join` reads: the connector's identity, the root
+/// certificate, and the signed file. The identity is issued straight into
+/// it, in memory, so its private key is written nowhere but where it goes.
+fn joining_for(
     dir: &Path,
-    file: &Path,
     name: &str,
     connector: ConnectorId,
     trust_domain: TrustDomain,
     signed: &[u8],
-) -> Result<()> {
-    let connectors = dir.join(CONNECTORS_DIR);
-    std::fs::create_dir_all(&connectors)
-        .with_context(|| format!("make {}", connectors.display()))?;
+) -> Result<Joining> {
     let identity = DevPki::open(dir, trust_domain)
         .with_context(|| format!("open the certificate authority in {}", dir.display()))?
         .identity_lasting(connector, DEV_CA_LIFETIME)
         .context("issue the connector's identity")?;
-    let joining = Joining {
+    Ok(Joining {
         name: name.to_owned(),
         private_key_pem: identity.private_key_pem,
         certificate_pem: identity.certificate_pem,
         trust_bundle_pem: identity.trust_bundle_pem,
         signed: signed.to_vec(),
-    };
+    })
+}
+
+/// `joining` as the one file `add` writes, readable by its owner only.
+fn write_join_file(dir: &Path, file: &Path, joining: &Joining) -> Result<()> {
+    let connectors = dir.join(CONNECTORS_DIR);
+    std::fs::create_dir_all(&connectors)
+        .with_context(|| format!("make {}", connectors.display()))?;
     write_owner_only(file, joining.to_text().as_bytes())
         .with_context(|| format!("write {}", file.display()))
 }
@@ -724,7 +1297,8 @@ fn lowest_free_address(network: OverlayNetwork, used: &[OverlayAddress]) -> Opti
         .find(|address| network.can_assign(*address) && !used.contains(address))
 }
 
-/// `text` with one connector appended. Appending is the only edit `add`
+/// `text` with one connector appended, and `ssh` with the destination that
+/// reaches its machine, if there is one. Appending is the only edit `add`
 /// makes, so every line a person wrote stays where it was; TOML allows a
 /// `[[connectors]]` block after a `[[permissions]]` one.
 fn with_connector(
@@ -733,10 +1307,14 @@ fn with_connector(
     id: ConnectorId,
     address: OverlayAddress,
     relay: &HttpsUrl,
+    ssh: Option<&str>,
 ) -> String {
     let line_end = if text.ends_with('\n') { "" } else { "\n" };
+    let ssh = ssh.map_or_else(String::new, |destination| {
+        format!("ssh = {}\n", toml_string(destination))
+    });
     format!(
-        "{text}{line_end}\n[[connectors]]\nname = \"{name}\"\nid = \"{id}\"\naddress = \"{address}\"\nrelays = [\"{relay}\"]\n",
+        "{text}{line_end}\n[[connectors]]\nname = \"{name}\"\nid = \"{id}\"\naddress = \"{address}\"\nrelays = [\"{relay}\"]\n{ssh}",
         address = address.as_ipv4(),
     )
 }
@@ -777,6 +1355,18 @@ fn with_permission(
         lines.push(format!("behind = {}", toml_string(range)));
     }
     format!("{text}{line_end}\n{}\n", lines.join("\n"))
+}
+
+/// `text` with one port appended, its values as typed: the `ca` crate reads
+/// them as it compiles the file.
+fn with_port(text: &str, connector: &str, local: &str, to: &str) -> String {
+    let line_end = if text.ends_with('\n') { "" } else { "\n" };
+    format!(
+        "{text}{line_end}\n[[ports]]\nconnector = {}\nlocal = {}\nto = {}\n",
+        toml_string(connector),
+        toml_string(local),
+        toml_string(to)
+    )
 }
 
 /// Where each permission's `ports` value is written in the text, and
@@ -932,6 +1522,7 @@ fn random_uuid(what: &str) -> Result<Uuid> {
 fn permissions_template(dir: &Path, network: OverlayNetworkId) -> String {
     let add = with_dir("chord server add <its name>", dir);
     let allow = with_dir("chord server allow web-1 db-1 --tcp 5432", dir);
+    let port = with_dir("chord server port app-1 15432 10.0.5.20:5432", dir);
     let joined = Path::new(DEFAULT_IDENTITY_DIR)
         .join(identity_files::SIGNED_PERMISSIONS)
         .display()
@@ -944,7 +1535,9 @@ fn permissions_template(dir: &Path, network: OverlayNetworkId) -> String {
 #   {add}
 # which gives it an identity and an address, adds it at the end of this
 # file and signs the file again. It writes one file to copy to the
-# connector's machine, and says what to run there.
+# connector's machine, and says what to run there. A connector's ssh is how
+# chord server reaches its machine to put files in place, and is in nothing
+# signed.
 #
 # Let one connector reach another, one way, with
 #   {allow}
@@ -954,10 +1547,16 @@ fn permissions_template(dir: &Path, network: OverlayNetworkId) -> String {
 # --udp, --icmp, --any, and --behind <range> for machines behind the
 # destination connector.
 #
+# Give a connector a port that stands for a host in another network, with
+#   {port}
+# which adds a [[ports]] block at the end of this file and signs the file
+# again. The port carries nothing until a permission from that connector
+# covers the host.
+#
 # To take a permission away, delete its block here, sign this file again:
 #   chord ca sign --dir {dir} {dir}/{PERMISSIONS_FILE} --out {dir}/{SIGNED_FILE} --lifetime 365d
 # copy {dir}/{SIGNED_FILE} to {joined} on each
-# connector's machine, and restart the relay and the connectors.
+# connector's machine, and restart the connectors.
 
 [network]
 id = "{network}"
@@ -975,6 +1574,7 @@ mod tests {
     use chord_relay::config::RelayConfig;
 
     use super::*;
+    use crate::ssh::stand_in::{Call, StandIn, UPLOADS};
 
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("chord-server-{name}-{}", std::process::id()));
@@ -1100,7 +1700,12 @@ mod tests {
         init(&dir, "relay.example.com").unwrap();
         add(&dir, "web-1").unwrap();
         add(&dir, "db-1").unwrap();
-        allow(&dir, &permission("web-1", "db-1", GrantProtocol::Icmp, &[])).unwrap();
+        allow(
+            &dir,
+            &permission("web-1", "db-1", GrantProtocol::Icmp, &[]),
+            &Remote::new,
+        )
+        .unwrap();
         let args = relay_args(&dir).unwrap();
         assert_eq!(args[0], "run");
         let relay = Relay::try_parse_from(
@@ -1152,8 +1757,9 @@ protocol = "icmp""#,
 
         let relay = HttpsUrl::parse("https://relay.example.com").unwrap();
         let id = ConnectorId::parse("00000000-0000-4000-8000-000000000003").unwrap();
-        let added = with_connector(&text, "app-1", id, address(4), &relay);
+        let added = with_connector(&text, "app-1", id, address(4), &relay, None);
         assert!(added.starts_with(&text));
+        assert!(!added.contains("\nssh = "), "{added}");
 
         let compiled = compile(&added);
         let names: Vec<&str> = compiled
@@ -1167,6 +1773,22 @@ protocol = "icmp""#,
         assert_eq!(app.address, address(4));
         assert_eq!(app.relays, [relay]);
         assert_eq!(compiled.connectors[0].policy.may_reach().len(), 1);
+    }
+
+    #[test]
+    fn a_connector_reached_by_ssh_keeps_its_destination() {
+        let dir = scratch("with-ssh");
+        init(&dir, "relay.example.com").unwrap();
+        let text = permissions_in(&dir);
+        let relay = HttpsUrl::parse("https://relay.example.com").unwrap();
+        let id = ConnectorId::parse("00000000-0000-4000-8000-000000000003").unwrap();
+        let added = with_connector(&text, "web-1", id, address(2), &relay, Some("admin@web-1"));
+        // After `relays`, as the last line of the block.
+        assert!(added.ends_with("\"]\nssh = \"admin@web-1\"\n"), "{added}");
+        assert_eq!(
+            compile(&added).connectors[0].ssh.as_deref(),
+            Some("admin@web-1")
+        );
     }
 
     #[test]
@@ -1304,7 +1926,11 @@ protocol = "icmp""#,
         );
         assert!(said.contains("private key"), "{said}");
         assert!(said.contains("delete the file on both machines"), "{said}");
-        assert!(said.contains("Restart the relay"), "{said}");
+        assert!(
+            said.contains("The relay admits web-1 as soon as the file is signed"),
+            "{said}"
+        );
+        assert!(!said.to_lowercase().contains("restart the relay"), "{said}");
         assert!(said.contains("100.96.0.2"), "{said}");
     }
 
@@ -1453,6 +2079,7 @@ protocol = "icmp""#,
         let refusal = allow(
             &not_set_up,
             &permission("web-1", "db-1", GrantProtocol::Icmp, &[]),
+            &Remote::new,
         )
         .unwrap_err()
         .to_string();
@@ -1480,7 +2107,7 @@ protocol = "icmp""#,
             ),
             (behind_in_the_network, "overlaps"),
         ] {
-            let refusal = allow(&dir, &new).unwrap_err().to_string();
+            let refusal = allow(&dir, &new, &Remote::new).unwrap_err().to_string();
             assert!(refusal.contains(says), "{says}: {refusal}");
             assert!(refusal.contains("othing was changed"), "{says}: {refusal}");
             assert_eq!(files_in(&dir), before, "{says}");
@@ -1490,9 +2117,13 @@ protocol = "icmp""#,
         broken.push_str("\nnot toml\n");
         std::fs::write(dir.join(PERMISSIONS_FILE), &broken).unwrap();
         let before = files_in(&dir);
-        let refusal = allow(&dir, &permission("web-1", "db-1", GrantProtocol::Icmp, &[]))
-            .unwrap_err()
-            .to_string();
+        let refusal = allow(
+            &dir,
+            &permission("web-1", "db-1", GrantProtocol::Icmp, &[]),
+            &Remote::new,
+        )
+        .unwrap_err()
+        .to_string();
         assert!(refusal.contains("does not check as it stands"), "{refusal}");
         assert!(refusal.contains("chord server allow"), "{refusal}");
         assert_eq!(files_in(&dir), before);
@@ -1540,6 +2171,7 @@ protocol = "icmp""#,
         let said = allow(
             &dir,
             &permission("web-1", "db-1", GrantProtocol::Tcp, &["5432"]),
+            &Remote::new,
         )
         .unwrap();
 
@@ -1576,10 +2208,8 @@ protocol = "icmp""#,
             "{said}"
         );
         assert!(!said.contains("app-1"), "{said}");
-        assert!(
-            said.contains("restart the relay, and then web-1 and db-1"),
-            "{said}"
-        );
+        assert!(said.contains("Then restart web-1 and db-1.\n"), "{said}");
+        assert!(!said.contains("relay"), "{said}");
     }
 
     #[test]
@@ -1588,12 +2218,14 @@ protocol = "icmp""#,
         allow(
             &dir,
             &permission("web-1", "db-1", GrantProtocol::Tcp, &["5432"]),
+            &Remote::new,
         )
         .unwrap();
 
         let said = allow(
             &dir,
             &permission("web-1", "db-1", GrantProtocol::Tcp, &["6432"]),
+            &Remote::new,
         )
         .unwrap();
         assert!(said.contains("on TCP ports 5432 and 6432"), "{said}");
@@ -1605,24 +2237,546 @@ protocol = "icmp""#,
         let said = allow(
             &dir,
             &permission("web-1", "db-1", GrantProtocol::Tcp, &["6432"]),
+            &Remote::new,
         )
         .unwrap();
         assert!(said.contains("already"), "{said}");
         assert_eq!(files_in(&dir), before);
 
-        let said = allow(&dir, &permission("web-1", "db-1", GrantProtocol::Tcp, &[])).unwrap();
+        let said = allow(
+            &dir,
+            &permission("web-1", "db-1", GrantProtocol::Tcp, &[]),
+            &Remote::new,
+        )
+        .unwrap();
         assert!(said.contains("on every TCP port"), "{said}");
         assert!(permissions_in(&dir).contains("ports = []"));
 
         let said = allow(
             &dir,
             &permission("web-1", "db-1", GrantProtocol::Tcp, &["5432"]),
+            &Remote::new,
         )
         .unwrap();
         assert!(said.contains("already"), "{said}");
 
-        let said = allow(&dir, &permission("web-1", "db-1", GrantProtocol::Icmp, &[])).unwrap();
+        let said = allow(
+            &dir,
+            &permission("web-1", "db-1", GrantProtocol::Icmp, &[]),
+            &Remote::new,
+        )
+        .unwrap();
         assert!(said.contains("by ping (ICMP)"), "{said}");
         assert_eq!(permissions_in(&dir).matches("[[permissions]]").count(), 2);
+    }
+
+    #[test]
+    fn a_port_is_appended_and_its_connector_holds_it() {
+        let dir = with_connectors("port-append", &["app-1", "db-1"]);
+        let before = permissions_in(&dir);
+        let said = port(&dir, "app-1", "15432", "10.0.5.21:5432", &Remote::new).unwrap();
+
+        let text = permissions_in(&dir);
+        assert!(text.starts_with(&before), "{text}");
+        let compiled = compile(&text);
+        let held = Port::new(
+            PortRange::new(15432, 15432).unwrap(),
+            Ipv4Addr::new(10, 0, 5, 21),
+            5432,
+        )
+        .unwrap();
+        assert_eq!(connector(&compiled, "app-1").ports, [held]);
+        assert_eq!(connector(&compiled, "db-1").ports, []);
+
+        assert!(
+            said.starts_with("app-1 has the port 15432, which stands for 10.0.5.21:5432.\n"),
+            "{said}"
+        );
+        assert!(
+            said.contains(&dir.join(SIGNED_FILE).display().to_string()),
+            "{said}"
+        );
+        assert!(said.contains("Then restart app-1."), "{said}");
+        assert!(
+            said.contains("carries nothing until a permission from app-1 covers 10.0.5.21:5432"),
+            "{said}"
+        );
+
+        allow(
+            &dir,
+            &NewPermission {
+                behind: Some("10.0.5.0/24".to_owned()),
+                ..permission("app-1", "db-1", GrantProtocol::Tcp, &["5432"])
+            },
+            &Remote::new,
+        )
+        .unwrap();
+        let said = port(&dir, "app-1", "9000-9009", "10.0.5.30", &Remote::new).unwrap();
+        assert!(said.contains("10.0.5.30 on ports 9000 to 9009"), "{said}");
+        assert!(said.contains("carries nothing until"), "{said}");
+        let said = port(&dir, "app-1", "25432", "10.0.5.22:5432", &Remote::new).unwrap();
+        assert!(
+            said.contains("A permission from app-1 covers 10.0.5.22:5432"),
+            "{said}"
+        );
+    }
+
+    #[test]
+    fn the_same_port_twice_says_already() {
+        let dir = with_connectors("port-twice", &["app-1"]);
+        port(&dir, "app-1", "15432", "10.0.5.21:5432", &Remote::new).unwrap();
+        let before = files_in(&dir);
+
+        let said = port(&dir, "app-1", "15432", "10.0.5.21:5432", &Remote::new).unwrap();
+        assert!(said.contains("already"), "{said}");
+        assert_eq!(files_in(&dir), before);
+    }
+
+    #[test]
+    fn a_refused_port_changes_nothing() {
+        let not_set_up = scratch("port-not-set-up");
+        let refusal = port(
+            &not_set_up,
+            "app-1",
+            "15432",
+            "10.0.5.21:5432",
+            &Remote::new,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(refusal.contains("not set up"), "{refusal}");
+        assert!(!not_set_up.exists());
+
+        let dir = with_connectors("port-refused", &["app-1"]);
+        port(&dir, "app-1", "15432", "10.0.5.21:5432", &Remote::new).unwrap();
+        let before = files_in(&dir);
+        for (local, to, says) in [
+            ("15432", "10.0.5.21:5432", "chord server add db-1"),
+            ("99999", "10.0.5.21:5432", "is not a port"),
+            ("9000-9009", "10.0.5.30:80", "cannot all go to port 80"),
+            ("15432", "10.0.5.22:5432", "already a port on"),
+            ("16432", "somewhere:5432", "IPv4 address"),
+        ] {
+            let connector = if says.contains("db-1") {
+                "db-1"
+            } else {
+                "app-1"
+            };
+            let refusal = port(&dir, connector, local, to, &Remote::new)
+                .unwrap_err()
+                .to_string();
+            assert!(refusal.contains(says), "{says}: {refusal}");
+            assert!(refusal.contains("othing was changed"), "{says}: {refusal}");
+            assert_eq!(files_in(&dir), before, "{says}");
+        }
+    }
+
+    /// A wait that gives up quickly, for tests.
+    const QUICK: Wait = Wait {
+        tries: 3,
+        every: Duration::from_millis(10),
+    };
+
+    /// How the stand-in answers as a machine with `chord` installed, whose
+    /// connector is up as soon as it starts.
+    const A_MACHINE: &str = "  'chord version') echo 'chord 1.0' ;;\n  \
+         'command -v chord') echo /usr/local/bin/chord ;;\n  \
+         'systemctl is-active chord-connector') echo active ;;\n  \
+         journalctl*) echo 'tunnel established; forwarding packets; press Ctrl-C to disconnect' ;;";
+
+    const UPLOAD: &str = r#"sh -c 'umask 077; f=$(mktemp) && cat > "$f" && echo "$f"'"#;
+
+    /// A stand-in in `scratch_name`'s folder answering `first`, then as
+    /// [`A_MACHINE`], and each upload with a new temporary file's path.
+    fn stand_in(scratch_name: &str, first: &str) -> StandIn {
+        StandIn::new(
+            &scratch(scratch_name),
+            &format!("{first}\n{A_MACHINE}\n{UPLOADS}"),
+        )
+    }
+
+    fn add_through(dir: &Path, ssh: &StandIn, name: &str, wait: Wait) -> Result<String> {
+        add_over_ssh(
+            dir,
+            name,
+            &Remote::with_program(name, &ssh.program),
+            None,
+            wait,
+        )
+    }
+
+    /// The calls made on the person's terminal: the ones that run `sudo`.
+    fn on_the_terminal(ssh: &StandIn) -> Vec<Call> {
+        ssh.calls()
+            .into_iter()
+            .filter(|call| call.terminal == "-t")
+            .collect()
+    }
+
+    #[test]
+    fn add_over_ssh_joins_the_machine_from_memory() {
+        let dir = with_connectors("ssh-add", &[]);
+        let ssh = stand_in("ssh-add-stand-in", "");
+        let said = add_through(&dir, &ssh, "web-1", QUICK).unwrap();
+
+        let compiled = compile(&permissions_in(&dir));
+        assert_eq!(connector(&compiled, "web-1").ssh.as_deref(), Some("web-1"));
+        assert!(permissions_in(&dir).contains("\nssh = \"web-1\"\n"));
+        assert!(
+            !join_file(&dir, "web-1").exists(),
+            "no file on this machine"
+        );
+
+        let calls = ssh.calls();
+        let sent = String::from_utf8(calls[2].stdin.clone().unwrap()).unwrap();
+        let joining = Joining::from_text(&sent).unwrap();
+        assert_eq!(joining.name, "web-1");
+        assert_eq!(joining.check().unwrap(), connector(&compiled, "web-1").id);
+
+        assert!(said.starts_with("web-1 is added"), "{said}");
+        assert!(said.ends_with("web-1 is connected.\n"), "{said}");
+    }
+
+    /// Two uploads as the login, then one `sudo` for all the root work,
+    /// which is given the two files and removes them.
+    #[test]
+    fn the_connector_joins_and_becomes_a_service_under_one_sudo() {
+        let dir = with_connectors("ssh-service", &[]);
+        let ssh = stand_in("ssh-service-stand-in", "");
+        add_through(&dir, &ssh, "web-1", QUICK).unwrap();
+
+        let calls = ssh.calls();
+        let shapes: Vec<(&str, &str)> = calls[..5]
+            .iter()
+            .map(|call| (call.terminal.as_str(), call.command.as_str()))
+            .collect();
+        assert_eq!(
+            shapes[..4],
+            [
+                ("-T", "chord version"),
+                ("-T", "command -v chord"),
+                ("-T", UPLOAD),
+                ("-T", UPLOAD),
+            ]
+        );
+        assert_eq!(
+            calls[3].stdin.as_deref(),
+            Some(service_unit("/usr/local/bin/chord").as_bytes())
+        );
+
+        let root = &calls[4];
+        assert_eq!(root.terminal, "-t");
+        assert!(
+            root.command
+                .starts_with("sh -c 'script=$1; shift; sudo sh -c"),
+            "{}",
+            root.command
+        );
+        assert!(
+            root.command.ends_with(" '/tmp/tmp.2' '/tmp/tmp.3'"),
+            "{}",
+            root.command
+        );
+        let work = [
+            "connector join - --no-start < \"$1\"",
+            "install -m 644 \"$2\" /etc/systemd/system/chord-connector.service",
+            "systemctl daemon-reload",
+            "systemctl enable --now chord-connector",
+        ];
+        let at: Vec<usize> = work
+            .iter()
+            .map(|step| root.command.find(step).unwrap())
+            .collect();
+        assert!(at.is_sorted(), "{}", root.command);
+        assert_eq!(on_the_terminal(&ssh).len(), 1, "sudo asks once");
+    }
+
+    #[test]
+    fn a_machine_without_chord_changes_nothing() {
+        let dir = with_connectors("ssh-no-chord", &[]);
+        let before = files_in(&dir);
+        let ssh = stand_in(
+            "ssh-no-chord-stand-in",
+            "  'chord version') echo 'sh: chord: not found'; exit 127 ;;",
+        );
+        let error = add_through(&dir, &ssh, "web-1", QUICK)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("check chord is installed failed"), "{error}");
+        assert!(
+            error.contains("chord must be installed on web-1 before web-1 can join there"),
+            "{error}"
+        );
+        assert!(
+            error.contains("chord server add web-1 --ssh web-1"),
+            "{error}"
+        );
+        assert_eq!(files_in(&dir), before);
+        assert_eq!(ssh.commands(), ["chord version"]);
+    }
+
+    #[test]
+    fn a_failed_join_puts_both_files_back() {
+        let dir = with_connectors("ssh-join-fails", &["db-1"]);
+        let before = files_in(&dir);
+        let ssh = stand_in(
+            "ssh-join-fails-stand-in",
+            "  *'connector join'*) echo 'this machine has already joined as db-1'; exit 1 ;;",
+        );
+        let error = add_through(&dir, &ssh, "web-1", QUICK)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(
+                "web-1: join as web-1, and start it as the chord-connector service failed"
+            ),
+            "{error}"
+        );
+        assert!(error.contains("already joined as db-1"), "{error}");
+        assert!(
+            error.contains("What was sent to web-1 for it was removed again."),
+            "{error}"
+        );
+        assert!(error.contains("are as they were before"), "{error}");
+        assert_eq!(files_in(&dir), before);
+        assert_eq!(ssh.calls().len(), 5, "nothing after the failed step");
+    }
+
+    #[test]
+    fn a_failed_upload_puts_both_files_back_and_removes_what_was_sent() {
+        let dir = with_connectors("ssh-upload-fails", &[]);
+        let before = files_in(&dir);
+        let ssh = stand_in(
+            "ssh-upload-fails-stand-in",
+            "  *mktemp*) [ \"$(seen mktemp)\" -eq 2 ] && exit 1; echo \"/tmp/tmp.$n\" ;;",
+        );
+        let error = add_through(&dir, &ssh, "web-1", QUICK)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("send the service's unit failed"), "{error}");
+        assert!(error.contains("Nothing was changed on web-1"), "{error}");
+        assert_eq!(files_in(&dir), before);
+        assert_eq!(ssh.commands().last().unwrap(), "rm -f '/tmp/tmp.2'");
+        assert_eq!(on_the_terminal(&ssh), []);
+    }
+
+    #[test]
+    fn add_over_ssh_waits_for_the_connector_to_connect() {
+        let dir = with_connectors("ssh-wait", &[]);
+        let ssh = stand_in(
+            "ssh-wait-stand-in",
+            "  journalctl*) [ \"$(seen journalctl)\" -ge 2 ] && echo 'forwarding packets' ;;",
+        );
+        let said = add_through(&dir, &ssh, "web-1", QUICK).unwrap();
+        assert!(said.ends_with("web-1 is connected.\n"), "{said}");
+        let looked = ssh
+            .commands()
+            .iter()
+            .filter(|command| command.starts_with("journalctl"))
+            .count();
+        assert_eq!(looked, 2);
+    }
+
+    /// A login that may not read the system's log waits under one `sudo`.
+    #[test]
+    fn a_log_only_root_may_read_is_waited_on_under_one_sudo() {
+        let dir = with_connectors("ssh-wait-root", &[]);
+        let ssh = stand_in(
+            "ssh-wait-root-stand-in",
+            "  journalctl*) echo 'No journal files were opened due to insufficient permissions.' ;;",
+        );
+        let said = add_through(&dir, &ssh, "web-1", QUICK).unwrap();
+        assert!(said.ends_with("web-1 is connected.\n"), "{said}");
+
+        let terminal = on_the_terminal(&ssh);
+        assert_eq!(terminal.len(), 2, "the set-up, then the wait");
+        assert!(
+            terminal[1]
+                .command
+                .contains("journalctl -u chord-connector -o cat --since -5min | grep -q -F")
+        );
+        assert!(
+            terminal[1].command.contains("-lt 3 ]"),
+            "{}",
+            terminal[1].command
+        );
+        let as_login = ssh
+            .commands()
+            .iter()
+            .filter(|command| command.starts_with("journalctl"))
+            .count();
+        assert_eq!(as_login, 1);
+    }
+
+    #[test]
+    fn a_connector_that_never_connects_is_left_as_it_is() {
+        let dir = with_connectors("ssh-never", &[]);
+        let ssh = stand_in(
+            "ssh-never-stand-in",
+            "  journalctl*) echo 'reaching the relay' ;;",
+        );
+        let said = add_through(&dir, &ssh, "web-1", QUICK).unwrap();
+        assert!(
+            said.ends_with(
+                "web-1 is set up and started, but has not connected yet. On web-1: journalctl -u chord-connector\n"
+            ),
+            "{said}"
+        );
+        assert!(
+            connector(&compile(&permissions_in(&dir)), "web-1")
+                .ssh
+                .is_some()
+        );
+    }
+
+    /// web-1 and db-1, each added with `--ssh`, and `others` added without.
+    fn reached_by_ssh(scratch_name: &str, others: &[&str]) -> PathBuf {
+        let dir = with_connectors(scratch_name, others);
+        let ssh = stand_in(&format!("{scratch_name}-adding"), "");
+        for name in ["web-1", "db-1"] {
+            add_through(&dir, &ssh, name, QUICK).unwrap();
+        }
+        dir
+    }
+
+    /// Whether `call` is the one `sudo` that puts a signed file in place
+    /// and restarts the connector.
+    fn puts_in_place(call: &Call) -> bool {
+        call.terminal == "-t"
+            && call.command.contains("install -m 600 \"$1\" ")
+            && call
+                .command
+                .contains("/var/lib/chord/identity/permissions.signed")
+            && call
+                .command
+                .contains("&& systemctl restart chord-connector")
+    }
+
+    #[test]
+    fn allow_puts_the_file_on_each_end_reached_by_ssh() {
+        let dir = reached_by_ssh("ssh-allow-both", &[]);
+        let ssh = stand_in("ssh-allow-both-stand-in", "");
+        let reach = |destination: &str| Remote::with_program(destination, &ssh.program);
+        let said = allow(
+            &dir,
+            &permission("web-1", "db-1", GrantProtocol::Tcp, &["5432"]),
+            &reach,
+        )
+        .unwrap();
+
+        let signed = std::fs::read(dir.join(SIGNED_FILE)).unwrap();
+        let calls = ssh.calls();
+        let destinations: Vec<&str> = calls.iter().map(|call| call.destination.as_str()).collect();
+        assert_eq!(destinations, ["web-1", "web-1", "db-1", "db-1"]);
+        for pair in calls.chunks(2) {
+            assert_eq!(pair[0].command, UPLOAD);
+            assert_eq!(pair[0].stdin.as_deref(), Some(&signed[..]));
+            assert!(puts_in_place(&pair[1]), "{}", pair[1].command);
+        }
+        assert!(
+            calls[1].command.ends_with(" '/tmp/tmp.0'"),
+            "{}",
+            calls[1].command
+        );
+        assert!(
+            said.contains("web-1: the new file is in place and it has restarted.\n"),
+            "{said}"
+        );
+        assert!(
+            said.contains("db-1: the new file is in place and it has restarted.\n"),
+            "{said}"
+        );
+        assert!(!said.contains("Copy"), "{said}");
+    }
+
+    #[test]
+    fn an_end_without_ssh_is_told_what_to_copy() {
+        let dir = reached_by_ssh("ssh-allow-one", &["batch-1"]);
+        let ssh = stand_in("ssh-allow-one-stand-in", "");
+        let reach = |destination: &str| Remote::with_program(destination, &ssh.program);
+        let said = allow(
+            &dir,
+            &permission("batch-1", "db-1", GrantProtocol::Icmp, &[]),
+            &reach,
+        )
+        .unwrap();
+
+        assert!(ssh.calls().iter().all(|call| call.destination == "db-1"));
+        assert!(
+            said.contains("db-1: the new file is in place and it has restarted.\n"),
+            "{said}"
+        );
+        assert!(
+            said.contains("batch-1 needs the new signed file. Copy\n"),
+            "{said}"
+        );
+        assert!(said.contains("Then restart batch-1.\n"), "{said}");
+        assert!(!said.contains("Then restart db-1"), "{said}");
+    }
+
+    #[test]
+    fn a_failed_copy_names_the_machine_and_the_way_by_hand() {
+        let dir = reached_by_ssh("ssh-allow-fails", &[]);
+        let ssh = StandIn::new(
+            &scratch("ssh-allow-fails-stand-in"),
+            "  *mktemp*) [ \"$(seen mktemp)\" -eq 1 ] && exit 1; echo \"/tmp/tmp.$n\" ;;",
+        );
+        let reach = |destination: &str| Remote::with_program(destination, &ssh.program);
+        let said = allow(
+            &dir,
+            &permission("web-1", "db-1", GrantProtocol::Icmp, &[]),
+            &reach,
+        )
+        .unwrap();
+
+        assert!(
+            said.contains("web-1: send the new signed file failed"),
+            "{said}"
+        );
+        assert!(
+            said.contains("web-1: the new file is signed all the same, so copy "),
+            "{said}"
+        );
+        assert!(
+            said.contains("db-1: the new file is in place and it has restarted.\n"),
+            "{said}"
+        );
+        let web_restarted = ssh
+            .calls()
+            .iter()
+            .any(|call| call.destination == "web-1" && call.terminal == "-t");
+        assert!(!web_restarted);
+    }
+
+    #[test]
+    fn port_puts_the_file_on_its_connector() {
+        let dir = reached_by_ssh("ssh-port", &[]);
+        let ssh = stand_in("ssh-port-stand-in", "");
+        let reach = |destination: &str| Remote::with_program(destination, &ssh.program);
+        let said = port(&dir, "web-1", "15432", "10.0.5.21:5432", &reach).unwrap();
+
+        let calls = ssh.calls();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].command, UPLOAD);
+        assert!(puts_in_place(&calls[1]), "{}", calls[1].command);
+        assert!(
+            said.contains("web-1: the new file is in place and it has restarted.\n"),
+            "{said}"
+        );
+        assert!(!said.contains("Copy"), "{said}");
+    }
+
+    /// The waiting for its log can need a second `sudo`, so the sentence
+    /// before asking does not promise one.
+    #[test]
+    fn the_sentence_before_asking_says_sudo_may_ask_twice() {
+        let said = what_will_happen("web-1", "web-1");
+        assert!(
+            said.ends_with(
+                "sudo may ask for your password; twice if your login cannot read the machine's journal."
+            ),
+            "{said}"
+        );
+        assert!(!said.contains("at most once"), "{said}");
     }
 }

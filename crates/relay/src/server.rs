@@ -12,7 +12,7 @@
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use chord_common::TransportError;
 use futures::StreamExt;
@@ -56,6 +56,9 @@ pub struct RelayServer {
     /// session act on.
     documents: Arc<HeldDocuments>,
     reached: Arc<ReachedLedger>,
+    /// The signed file's modification time as read at start, so a change
+    /// made before the relay serves is still taken.
+    signed_file_seen: Option<SystemTime>,
 }
 
 impl RelayServer {
@@ -112,7 +115,9 @@ impl RelayServer {
         let tls = RequireConnectorCertificates::new(tls_context);
 
         let documents = Arc::new(HeldDocuments::new());
+        let mut signed_file_seen = None;
         if let Some(file) = &config.signed_file {
+            signed_file_seen = signed_file::modified(&file.path);
             let held = signed_file::hold_all(file, &documents).map_err(|error| {
                 TransportError::Configure {
                     action: "run from the signed file".to_owned(),
@@ -141,6 +146,7 @@ impl RelayServer {
             tls,
             documents,
             reached: Arc::new(ReachedLedger::new()),
+            signed_file_seen,
         })
     }
 
@@ -201,6 +207,13 @@ impl RelayServer {
                 Arc::clone(&self.reached),
             ))
         });
+        let following = self.config.signed_file.clone().map(|settings| {
+            tokio::spawn(signed_file::follow(
+                settings,
+                Arc::clone(&self.documents),
+                self.signed_file_seen,
+            ))
+        });
 
         // Packets other relays forward to us arrive on their own socket, not
         // on any agent's connection, so they need a task of their own. It is
@@ -252,7 +265,11 @@ impl RelayServer {
         }
 
         close_connections(stopping, connections).await;
-        for task in cluster_tasks.into_iter().chain(control_session) {
+        for task in cluster_tasks
+            .into_iter()
+            .chain(control_session)
+            .chain(following)
+        {
             task.abort();
         }
         if let Some(cluster) = &self.cluster {

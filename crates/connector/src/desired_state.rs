@@ -377,6 +377,7 @@ mod tests {
             ConnectorPolicy::none(),
             anchors.clone(),
             RenewalOverrides::none(),
+            Vec::new(),
         )
         .unwrap()
     }

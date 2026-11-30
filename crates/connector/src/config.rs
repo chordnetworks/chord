@@ -23,19 +23,54 @@ use clap::Args;
 use crate::enroll::EnrollmentRequest;
 use crate::identity::IdentityStore;
 use crate::identity_secret::IdentitySecret;
-use crate::join_token::{JoinToken, saved_control_url};
+use crate::join_token::{JoinToken, saved_control_url, saved_mode};
 use crate::tls::{ClientIdentity, ClientTls, TlsTrust};
 
 /// Where a connector keeps its identity unless told otherwise: beside the
 /// signing machine's own files, if both are on one machine.
 pub const DEFAULT_IDENTITY_DIR: &str = "/var/lib/chord/identity";
 
+/// How traffic gets between this machine and the tunnel. Chosen at `join`
+/// and never guessed from what the process is allowed to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
+pub enum ConnectorMode {
+    /// A network device the kernel routes through, which needs root or a
+    /// privileged container.
+    #[default]
+    Tun,
+    /// Packets built in the process itself, which needs no privileges but
+    /// cannot pass traffic on to a range behind the connector.
+    Proxy,
+}
+
+impl std::fmt::Display for ConnectorMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Tun => "tun",
+            Self::Proxy => "proxy",
+        })
+    }
+}
+
+impl std::str::FromStr for ConnectorMode {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        match text {
+            "tun" => Ok(Self::Tun),
+            "proxy" => Ok(Self::Proxy),
+            other => Err(format!("{other:?} is not a mode: expected tun or proxy")),
+        }
+    }
+}
+
 /// `chord connector join`'s flags.
 #[derive(Debug, Args)]
 pub struct JoinArgs {
     /// The file `chord server add` wrote for this connector, such as
-    /// `web-1.join`, or the token the Console shows. A token may come from
-    /// the environment instead, which keeps it out of a process listing.
+    /// `web-1.join`, or `-` to read it from standard input, or the token the
+    /// Console shows. A token may come from the environment instead, which
+    /// keeps it out of a process listing.
     #[arg(
         value_name = "FILE_OR_TOKEN",
         env = "CHORD_JOIN_TOKEN",
@@ -51,10 +86,20 @@ pub struct JoinArgs {
     #[arg(long, env = "CHORD_INTERFACE", default_value = "chord0")]
     pub interface: String,
 
+    /// TUN mode creates a network device, and needs root. Proxy mode needs
+    /// no privileges, but cannot pass traffic on to a range behind this
+    /// connector. Kept beside the identity, so `run` starts it the same way.
+    #[arg(long, env = "CHORD_MODE", default_value = "tun")]
+    pub mode: ConnectorMode,
+
     /// On Kubernetes: a secret that keeps a copy of the identity, as for
     /// `run`. Used only when joining with a token.
     #[arg(long, env = "CHORD_IDENTITY_SECRET")]
     pub identity_secret: Option<String>,
+
+    /// Join, then stop instead of running, for a service to start it.
+    #[arg(long)]
+    pub no_start: bool,
 }
 
 /// `chord connector run`'s flags, before validation.
@@ -117,6 +162,11 @@ pub struct AgentConfig {
     /// Name of the TUN interface to create.
     #[arg(long, env = "CHORD_INTERFACE", default_value = "chord0")]
     interface: String,
+
+    /// TUN mode or proxy mode, as for `join`. When it is not given, the mode
+    /// `join` kept beside the identity, and otherwise TUN mode.
+    #[arg(long, env = "CHORD_MODE")]
+    mode: Option<ConnectorMode>,
 
     /// Trust this PEM CA for Chord's servers instead of the system's root
     /// certificates — for example a development root.
@@ -231,6 +281,11 @@ pub struct UninstallConfig {
 impl AgentConfig {
     /// Validates the flags `run` was given.
     pub fn resolve(self) -> Result<ResolvedAgentConfig, ConfigError> {
+        let mode = self
+            .mode
+            .or_else(|| saved_mode(&self.identity_dir))
+            .unwrap_or_default();
+
         // clap allows at most one of the two. Each source says whom to
         // trust when `--ca` does not.
         let (source, trust_by_default) = match (self.control_url, self.configuration) {
@@ -241,7 +296,7 @@ impl AgentConfig {
             (None, Some(path)) => (ConfigurationSource::SignedFile(path), TlsTrust::SystemRoots),
             (None, None) if ResolvedAgentConfig::has_joined(&self.identity_dir) => {
                 let mut joined =
-                    ResolvedAgentConfig::joined(self.identity_dir, self.interface, self.ca);
+                    ResolvedAgentConfig::joined(self.identity_dir, self.interface, mode, self.ca);
                 joined.relay_override = self.relay;
                 return Ok(joined);
             }
@@ -278,6 +333,7 @@ impl AgentConfig {
             source,
             relay_override: self.relay,
             interface_name: self.interface,
+            mode,
             tls: ClientTls {
                 trust,
                 identity: ClientIdentity::in_directory(&self.identity_dir),
@@ -330,6 +386,7 @@ pub struct ResolvedAgentConfig {
     /// `--relay`, which wins over the relays the control plane assigns.
     pub relay_override: Option<HttpsUrl>,
     pub interface_name: String,
+    pub mode: ConnectorMode,
     /// Whom the agent trusts, and the identity it presents.
     pub tls: ClientTls,
     pub identity_dir: PathBuf,
@@ -354,7 +411,12 @@ impl ResolvedAgentConfig {
     /// Running from what `join` left in `identity_dir`: the signed file
     /// there, and the root there to trust the relay through, unless `ca`
     /// names another. Nothing enrolls or renews, as with any signed file.
-    pub fn joined(identity_dir: PathBuf, interface_name: String, ca: Option<PathBuf>) -> Self {
+    pub fn joined(
+        identity_dir: PathBuf,
+        interface_name: String,
+        mode: ConnectorMode,
+        ca: Option<PathBuf>,
+    ) -> Self {
         let trust =
             TlsTrust::CaFile(ca.unwrap_or_else(|| identity_dir.join(identity_files::TRUST_BUNDLE)));
         Self {
@@ -363,6 +425,7 @@ impl ResolvedAgentConfig {
             ),
             relay_override: None,
             interface_name,
+            mode,
             tls: ClientTls {
                 trust,
                 identity: ClientIdentity::in_directory(&identity_dir),
@@ -380,6 +443,7 @@ impl ResolvedAgentConfig {
         token: &JoinToken,
         identity_dir: PathBuf,
         interface_name: String,
+        mode: ConnectorMode,
         identity_secret: Option<&str>,
     ) -> Result<Self, ConfigError> {
         let trust = token
@@ -389,6 +453,7 @@ impl ResolvedAgentConfig {
             source: ConfigurationSource::ControlPlane(token.control_url.clone()),
             relay_override: None,
             interface_name,
+            mode,
             tls: ClientTls {
                 trust: trust.clone(),
                 identity: ClientIdentity::in_directory(&identity_dir),
@@ -451,6 +516,7 @@ mod tests {
             ("enrollment-token", "CHORD_ENROLLMENT_TOKEN"),
             ("enroll-url", "CHORD_ENROLL_URL"),
             ("interface", "CHORD_INTERFACE"),
+            ("mode", "CHORD_MODE"),
             ("ca", "CHORD_CA"),
         ] {
             assert_eq!(variable(flag).as_deref(), Some(name), "--{flag}");
@@ -618,6 +684,53 @@ mod tests {
     }
 
     #[test]
+    fn the_mode_defaults_to_tun_and_proxy_is_accepted() {
+        let dir = std::env::temp_dir().join(format!("chord-config-{}-mode", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mode = |extra: &[&str]| {
+            let mut args = vec![
+                "--control-url",
+                "https://control.example",
+                "--identity-dir",
+                dir.to_str().unwrap(),
+            ];
+            args.extend_from_slice(extra);
+            run_flags(&args).unwrap().resolve().unwrap().mode
+        };
+        assert_eq!(mode(&[]), ConnectorMode::Tun);
+        assert_eq!(mode(&["--mode", "proxy"]), ConnectorMode::Proxy);
+        assert!(run_flags(&["--mode", "kernel"]).is_err());
+    }
+
+    /// `join` keeps the mode beside the identity, so `run` alone starts the
+    /// connector the same way; a mode given to `run` still wins.
+    #[test]
+    fn run_with_no_flags_runs_in_the_mode_join_kept() {
+        let dir = std::env::temp_dir().join(format!("chord-config-{}-kept", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(identity_files::CONTROL_URL),
+            "https://control.example\n",
+        )
+        .unwrap();
+        let mode = |extra: &[&str]| {
+            let mut args = vec!["--identity-dir", dir.to_str().unwrap()];
+            args.extend_from_slice(extra);
+            run_flags(&args).unwrap().resolve().unwrap().mode
+        };
+        assert_eq!(mode(&[]), ConnectorMode::Tun);
+
+        crate::join_token::keep_mode(&dir, ConnectorMode::Proxy).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join(identity_files::MODE)).unwrap(),
+            "proxy\n"
+        );
+        assert_eq!(mode(&[]), ConnectorMode::Proxy);
+        assert_eq!(mode(&["--mode", "tun"]), ConnectorMode::Tun);
+    }
+
+    #[test]
     fn a_token_join_without_a_root_trusts_the_system() {
         let dir = std::env::temp_dir().join(format!("chord-config-{}-public", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -652,6 +765,7 @@ mod tests {
             &token,
             PathBuf::from("/var/lib/chord/identity"),
             "chord0".to_owned(),
+            ConnectorMode::Tun,
             None,
         )
         .unwrap();

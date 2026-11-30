@@ -31,8 +31,8 @@ use chord_identity::TrustAnchors;
 use serde_json::Value;
 use thiserror::Error;
 
+use crate::config::ConnectorMode;
 use crate::files::{Secrecy, WriteError, create_private_dir, write_atomically};
-use crate::join::Joining;
 
 /// What every token starts with. A file and a token are told apart before
 /// this is looked at; this tells a token from a mistyped word.
@@ -98,8 +98,8 @@ impl JoinToken {
         let value: Value = serde_json::from_slice(&bytes)
             .map_err(|_| JoinTokenError::Damaged("what it holds cannot be read".to_owned()))?;
 
-        let name = field(&value, "name", "the connector's name")?;
-        if !Joining::can_name(name) {
+        let name = field(&value, "name", "the connector's name")?.trim();
+        if !is_a_connectors_name(name) {
             return Err(JoinTokenError::Damaged(format!(
                 "it names {name:?}, which is not a connector's name"
             )));
@@ -178,6 +178,31 @@ impl JoinToken {
 pub fn saved_control_url(identity_dir: &Path) -> Option<HttpsUrl> {
     let text = std::fs::read_to_string(identity_dir.join(identity_files::CONTROL_URL)).ok()?;
     HttpsUrl::parse(text.trim()).ok()
+}
+
+/// Keeps the mode a connector joined in beside its identity, so `chord
+/// connector run` with no flags starts it the same way.
+pub fn keep_mode(identity_dir: &Path, mode: ConnectorMode) -> Result<(), WriteError> {
+    create_private_dir(identity_dir)?;
+    write_atomically(
+        &identity_dir.join(identity_files::MODE),
+        format!("{mode}\n").as_bytes(),
+        Secrecy::Public,
+    )
+}
+
+/// The mode `join` kept in `identity_dir`, if it kept one and it still reads.
+pub fn saved_mode(identity_dir: &Path) -> Option<ConnectorMode> {
+    let text = std::fs::read_to_string(identity_dir.join(identity_files::MODE)).ok()?;
+    text.trim().parse().ok()
+}
+
+/// The Management API allows a connector's name 1 to 100 characters. A
+/// token's name is only printed and written into a file's contents, never
+/// used as a file name as a join file's is, so any text is fine except
+/// control characters, which would spoil what `join` prints.
+fn is_a_connectors_name(name: &str) -> bool {
+    (1..=100).contains(&name.chars().count()) && !name.chars().any(char::is_control)
 }
 
 fn field<'a>(value: &'a Value, key: &str, what: &str) -> Result<&'a str, JoinTokenError> {
@@ -294,6 +319,29 @@ mod tests {
         for (text, expected) in cases {
             let error = JoinToken::from_text(text).unwrap_err().to_string();
             assert!(error.contains(expected), "{text}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_name_with_spaces_is_a_name_and_a_broken_one_is_not() {
+        let named = |name: &str| {
+            let json = serde_json::json!({
+                "connector": "00000000-0000-4000-8000-00000000000a",
+                "name": name,
+                "token": "chord_et_0",
+                "enroll": "https://enroll.example:8443",
+                "control": "https://control.example:8445",
+            });
+            JoinToken::from_text(&encoded(&json.to_string()))
+        };
+
+        assert_eq!(named("Acme Customer").unwrap().name, "Acme Customer");
+        for broken in ["", "   ", "two\nlines", &"x".repeat(101)] {
+            let error = named(broken).unwrap_err().to_string();
+            assert!(
+                error.contains("not a connector's name"),
+                "{broken:?}: {error}"
+            );
         }
     }
 

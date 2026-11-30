@@ -15,6 +15,7 @@
 //! id = "0b6e…"
 //! address = "100.96.0.2"
 //! relays = ["https://relay.example.com:443"]
+//! ssh = "web-1"              # left out: the machine is reached by hand
 //!
 //! [[permissions]]
 //! from = "web-1"
@@ -22,7 +23,19 @@
 //! protocol = "tcp"           # tcp, udp, icmp or any
 //! ports = ["5432", "8000-8099"]  # left out: every port
 //! behind = "10.0.5.0/24"     # left out: db-1 itself
+//!
+//! [[ports]]
+//! connector = "web-1"
+//! local = "15432"            # or a range, "9000-9009"
+//! to = "10.0.5.20:5432"      # a range goes to the same ports: "10.0.5.30"
 //! ```
+//!
+//! `ssh` is how `chord server` reaches a connector's machine to put files in
+//! place. It is in nothing signed: the connector never sees it.
+//!
+//! A port is for a connector in proxy mode, which listens on it and carries
+//! each connection to the host and port it names. It permits nothing: a
+//! permission from that connector must still cover the host.
 //!
 //! Each permission is in two policies: the destination's address in the
 //! source's `may_reach`, and the source's address in the destination's
@@ -36,7 +49,7 @@ use std::net::Ipv4Addr;
 
 use chord_common::{
     ConnectorId, ConnectorPolicy, Grant, GrantProtocol, HttpsUrl, OverlayAddress, OverlayNetwork,
-    PolicyError, PortRange,
+    PolicyError, Port, PortRange,
 };
 use ipnet::Ipv4Net;
 use serde::Deserialize;
@@ -51,6 +64,8 @@ pub struct PermissionsFile {
     connectors: Vec<ConnectorEntry>,
     #[serde(default)]
     permissions: Vec<PermissionEntry>,
+    #[serde(default)]
+    ports: Vec<PortEntry>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -67,6 +82,7 @@ struct ConnectorEntry {
     id: String,
     address: Ipv4Addr,
     relays: Vec<String>,
+    ssh: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -78,6 +94,15 @@ struct PermissionEntry {
     #[serde(default)]
     ports: Vec<String>,
     behind: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PortEntry {
+    connector: String,
+    local: String,
+    /// `address:port`, or `address` alone for the same ports on that host.
+    to: String,
 }
 
 /// Why a permissions file cannot be signed. Each names what to fix.
@@ -120,6 +145,13 @@ pub enum PermissionsError {
 
     #[error("connector {name:?}'s policy cannot be used: {source}")]
     Policy { name: String, source: PolicyError },
+
+    #[error("the port {local} on {connector:?}: {reason}")]
+    Port {
+        connector: String,
+        local: String,
+        reason: String,
+    },
 }
 
 /// One connector, with everything its signed configuration says.
@@ -130,6 +162,11 @@ pub struct CompiledConnector {
     pub address: OverlayAddress,
     pub relays: Vec<HttpsUrl>,
     pub policy: ConnectorPolicy,
+    /// The local ports it listens on in proxy mode, in the file's order.
+    pub ports: Vec<Port>,
+    /// What to give `ssh` to reach its machine, if `chord server` may. Never
+    /// signed.
+    pub ssh: Option<String>,
 }
 
 /// The network, and each connector in it with its policy, in the file's
@@ -149,7 +186,8 @@ impl PermissionsFile {
     pub fn compile(&self) -> Result<Compiled, PermissionsError> {
         let network = OverlayNetwork::parse(&self.network.id, &self.network.range)
             .map_err(|error| PermissionsError::Network(error.to_string()))?;
-        let connectors = self.connectors(network)?;
+        let mut connectors = self.connectors(network)?;
+        self.give_ports(&mut connectors)?;
         let addresses: HashMap<&str, OverlayAddress> = connectors
             .iter()
             .map(|connector| (connector.name.as_str(), connector.address))
@@ -289,10 +327,72 @@ impl PermissionsFile {
                 address,
                 relays,
                 policy: ConnectorPolicy::none(),
+                ports: Vec::new(),
+                ssh: entry.ssh.clone(),
             });
         }
         Ok(connectors)
     }
+
+    /// Gives each connector the ports the file names on it. Two of its ports
+    /// may not share a local port: only one can listen there.
+    fn give_ports(&self, connectors: &mut [CompiledConnector]) -> Result<(), PermissionsError> {
+        for entry in &self.ports {
+            let refused = |reason: String| PermissionsError::Port {
+                connector: entry.connector.clone(),
+                local: entry.local.clone(),
+                reason,
+            };
+            let port = port_entry(&entry.local, &entry.to).map_err(refused)?;
+            let Some(connector) = connectors
+                .iter_mut()
+                .find(|connector| connector.name == entry.connector)
+            else {
+                return Err(refused(format!(
+                    "there is no connector called {:?}",
+                    entry.connector
+                )));
+            };
+            if let Some(taken) = connector
+                .ports
+                .iter()
+                .find(|other| overlap(other.local(), port.local()))
+            {
+                return Err(refused(format!(
+                    "{} is already a port on {:?}: {taken}",
+                    taken.local(),
+                    entry.connector
+                )));
+            }
+            connector.ports.push(port);
+        }
+        Ok(())
+    }
+}
+
+/// A `[[ports]]` entry's `local` and `to`, as one port. Public so `chord
+/// server port` reads its command line exactly as this file's ports are read.
+pub fn port_entry(local: &str, to: &str) -> Result<Port, String> {
+    let local = port_range(local)?;
+    let (address, on_host) = match to.split_once(':') {
+        Some((address, port)) => (
+            address,
+            port.trim().parse::<u16>().map_err(|_| {
+                format!("{to:?} is not an address and a port, such as 10.0.5.20:5432")
+            })?,
+        ),
+        // The same ports on the host as on the connector.
+        None => (to, local.first()),
+    };
+    let address = address
+        .trim()
+        .parse::<Ipv4Addr>()
+        .map_err(|_| format!("{to:?} does not start with an IPv4 address, such as 10.0.5.20"))?;
+    Port::new(local, address, on_host).map_err(|error| error.to_string())
+}
+
+fn overlap(one: PortRange, other: PortRange) -> bool {
+    one.first() <= other.last() && other.first() <= one.last()
 }
 
 /// `5432` or `8000-8099`. Public so `chord server allow` reads a port from
@@ -315,6 +415,11 @@ pub fn port_range(text: &str) -> Result<PortRange, String> {
 #[cfg(test)]
 mod tests {
     use std::fmt::Write;
+    use std::time::Duration;
+
+    use chord_common::TrustDomain;
+    use chord_identity::{ConfigurationSignerTrust, TrustAnchors};
+    use chord_proto::{DocumentVerifier, signed_file};
 
     use super::*;
 
@@ -435,6 +540,68 @@ mod tests {
         assert_eq!(web.policy, ConnectorPolicy::none());
     }
 
+    fn with_ssh_on_web(text: &str) -> String {
+        text.replacen(
+            "relays = [\"https://relay-1:4433\"]\n",
+            "relays = [\"https://relay-1:4433\"]\nssh = \"web-1.example\"\n",
+            1,
+        )
+    }
+
+    #[test]
+    fn a_connector_may_carry_how_to_reach_its_machine() {
+        let compiled = compile(&with_ssh_on_web(&file_for(&[]))).unwrap();
+        assert_eq!(compiled.connectors[0].ssh.as_deref(), Some("web-1.example"));
+        assert_eq!(compiled.connectors[1].ssh, None);
+    }
+
+    /// The destination is for `chord server` alone: what is signed for each
+    /// connector is the same, byte for byte, with it or without it.
+    #[test]
+    fn how_to_reach_a_machine_is_not_signed() {
+        let dir = std::env::temp_dir().join(format!("chord-ssh-sign-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let trust_domain = TrustDomain::parse(TrustDomain::DEVELOPMENT).unwrap();
+        let pki = crate::DevPki::create(
+            &dir,
+            &crate::DevPkiOptions {
+                trust_domain: trust_domain.clone(),
+                server_names: vec!["localhost".to_owned()],
+                server_addresses: vec![Ipv4Addr::LOCALHOST.into()],
+            },
+        )
+        .unwrap();
+        let mut verifier = DocumentVerifier::new(ConfigurationSignerTrust::new(
+            TrustAnchors::from_pem(&std::fs::read(dir.join(crate::pki_files::ROOT_CERT)).unwrap())
+                .unwrap(),
+            trust_domain.clone(),
+        ));
+        let mut signed_contents = |text: &str| {
+            let file = crate::sign::sign(
+                pki.dir(),
+                trust_domain.clone(),
+                &compile(text).unwrap(),
+                Duration::from_secs(3600),
+            )
+            .unwrap();
+            signed_file::decode(&file)
+                .unwrap()
+                .iter()
+                .map(|document| {
+                    let target = ConnectorId::parse(&document.connector_id).unwrap();
+                    let checked = verifier.verify(&document.signed_document, target).unwrap();
+                    (checked.target, checked.config_hash)
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let text = file_for(&[permission("tcp", &[(5432, 5432)])]);
+        assert_eq!(
+            signed_contents(&with_ssh_on_web(&text)),
+            signed_contents(&text)
+        );
+    }
+
     fn refusal(text: &str) -> String {
         compile(text).unwrap_err().to_string()
     }
@@ -503,5 +670,52 @@ mod tests {
     fn a_word_the_file_does_not_know_is_refused() {
         let text = file_for(&[]).replace("[network]\n", "[network]\nreach = \"everything\"\n");
         assert!(refusal(&text).contains("unknown field"));
+    }
+
+    fn with_port(connector: &str, local: &str, to: &str) -> String {
+        format!(
+            "{}\n[[ports]]\nconnector = \"{connector}\"\nlocal = \"{local}\"\nto = \"{to}\"\n",
+            file_for(&[])
+        )
+    }
+
+    fn port(first: u16, last: u16, host: [u8; 4], on_host: u16) -> Port {
+        Port::new(
+            PortRange::new(first, last).unwrap(),
+            Ipv4Addr::from(host),
+            on_host,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_port_compiles_onto_its_connector() {
+        let compiled = compile(&with_port("web-1", "15432", "10.0.5.20:5432")).unwrap();
+        assert_eq!(
+            compiled.connectors[0].ports,
+            [port(15432, 15432, [10, 0, 5, 20], 5432)]
+        );
+        assert_eq!(compiled.connectors[1].ports, []);
+    }
+
+    #[test]
+    fn a_range_to_an_address_alone_goes_to_the_same_ports() {
+        let compiled = compile(&with_port("web-1", "9000-9009", "10.0.5.30")).unwrap();
+        assert_eq!(
+            compiled.connectors[0].ports,
+            [port(9000, 9009, [10, 0, 5, 30], 9000)]
+        );
+    }
+
+    #[test]
+    fn a_port_on_an_unknown_connector_is_refused() {
+        let text = with_port("app-1", "15432", "10.0.5.20:5432");
+        assert!(refusal(&text).contains("no connector called \"app-1\""));
+    }
+
+    #[test]
+    fn a_range_to_one_port_is_refused() {
+        let text = with_port("web-1", "9000-9009", "10.0.5.30:80");
+        assert!(refusal(&text).contains("cannot all go to port 80"));
     }
 }

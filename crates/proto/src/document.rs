@@ -56,15 +56,23 @@ use crate::v1::{AckResult, DesiredState};
 /// The newest desired-state schema this code understands. Schema 2 is schema
 /// 1 with grants that name a range behind a connector. Schema 3 was schema 2
 /// with grants with every connector in the network, which nothing writes any
-/// more. Schema 4 is schema 3 with grants into another network.
+/// more. Schema 4 is schema 3 with grants into another network. Schema 5 is
+/// schema 4 with local ports a connector in proxy mode listens on.
 ///
 /// A document is written in the oldest schema that can say what it holds, so
 /// one with no range is still schema 1 and a reader from before ranges goes
 /// on accepting it. Such a reader must refuse one with a range: protobuf
 /// would hand it the grant without the range, and it would read the grant as
 /// reaching the connector itself. In the same way, a reader before schema 4
-/// would read a grant into another network as one into its own.
-pub const SCHEMA_VERSION: u32 = 4;
+/// would read a grant into another network as one into its own, and a
+/// reader before schema 5 would run without the ports it was given.
+pub const SCHEMA_VERSION: u32 = 5;
+
+/// The schema that brought local ports.
+const PORTS_SCHEMA: u32 = 5;
+
+/// The schema that brought grants into another network.
+const NETWORKS_SCHEMA: u32 = 4;
 
 /// The schema that brought grants behind a connector.
 const RANGES_SCHEMA: u32 = 2;
@@ -164,8 +172,10 @@ pub struct SignedDocument {
 /// The oldest schema that can say what `configuration` holds.
 fn schema_for(configuration: &ConnectorConfiguration) -> u32 {
     let policy = configuration.policy();
-    if policy.crosses_networks() {
-        SCHEMA_VERSION
+    if !configuration.ports().is_empty() {
+        PORTS_SCHEMA
+    } else if policy.crosses_networks() {
+        NETWORKS_SCHEMA
     } else if policy.names_a_range() {
         RANGES_SCHEMA
     } else {
@@ -389,7 +399,7 @@ impl DocumentVerifier {
         let configuration = ConnectorConfiguration::from_wire(wire)?;
         if schema < u64::from(schema_for(&configuration)) {
             return Err(DocumentError::BadPayload(format!(
-                "schema {schema} cannot hold what this document's grants name"
+                "schema {schema} cannot hold what this document's grants or ports name"
             )));
         }
 

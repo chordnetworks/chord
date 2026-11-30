@@ -83,6 +83,10 @@ pub mod identity_files {
     pub const CONTROL_URL: &str = "control.url";
     /// The private root Chord's servers chain to, when a token carried one.
     pub const SERVER_ROOT: &str = "server-root.crt";
+    /// Whether the connector runs in TUN mode or proxy mode, written by
+    /// `chord connector join`, so `chord connector run` with no flags starts
+    /// it the same way.
+    pub const MODE: &str = "mode";
 }
 
 /// The namespace an identity was issued in, such as `chordnetworks.io`.

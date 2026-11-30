@@ -17,7 +17,10 @@ connections. Three parts do it, all in one program, `chord`:
   outbound connection: QUIC, with the packets inside HTTP/3 datagrams, as
   CONNECT-IP (RFC 9484) describes. A connector can also stand in for machines
   on its local network that run nothing, such as a database, passing traffic
-  to them and their answers back.
+  to them and their answers back. Joined with `--mode proxy`, where root or a
+  privileged container is refused, a connector makes no interface and asks
+  the machine for nothing: it builds and answers its packets itself, inside
+  the process, and is the same connector to the relay in every other way.
 - **The relay** (`chord relay`) runs somewhere every connector can reach, such
   as a public server. It accepts connectors' connections, checks each packet,
   and passes it to the connector it is addressed to. Relays can run as a

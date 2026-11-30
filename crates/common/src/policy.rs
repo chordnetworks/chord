@@ -99,6 +99,12 @@ pub enum PolicyError {
 
     #[error("{0} is said to be in two networks")]
     AddressInTwoNetworks(OverlayAddress),
+
+    #[error(
+        "ports {local} cannot all go to port {port}: a range of ports goes to the same ports \
+         on one host"
+    )]
+    RangeToOnePort { local: PortRange, port: u16 },
 }
 
 /// What a grant permits sending. Only TCP and UDP have ports.
@@ -181,6 +187,69 @@ impl fmt::Display for PortRange {
             write!(f, "{}", self.first)
         } else {
             write!(f, "{}-{}", self.first, self.last)
+        }
+    }
+}
+
+/// A port on a proxy-mode connector that stands for one host and port: a
+/// connection to `local` on the connector is carried to `address`. A range
+/// of local ports goes to the same ports on that host.
+///
+/// A port permits nothing. What it carries is still checked against the
+/// connector's policy like any other packet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Port {
+    local: PortRange,
+    address: Ipv4Addr,
+    on_host: u16,
+}
+
+impl Port {
+    /// For a range, `port` is the range's first port, since each local port
+    /// goes to the same port on the host.
+    pub fn new(local: PortRange, address: Ipv4Addr, port: u16) -> Result<Self, PolicyError> {
+        PortRange::new(port, port)?;
+        if local.first() != local.last() && port != local.first() {
+            return Err(PolicyError::RangeToOnePort { local, port });
+        }
+        Ok(Self {
+            local,
+            address,
+            on_host: port,
+        })
+    }
+
+    pub fn local(&self) -> PortRange {
+        self.local
+    }
+
+    pub fn address(&self) -> Ipv4Addr {
+        self.address
+    }
+
+    /// The host's port for the first local port.
+    pub fn port(&self) -> u16 {
+        self.on_host
+    }
+
+    /// The host's port a connection to `local` goes to, or `None` when
+    /// `local` is not one of this port's.
+    pub fn destination_port_for(&self, local: u16) -> Option<u16> {
+        if !self.local.contains(local) {
+            return None;
+        }
+        // One local port goes to `on_host`; a range has it as its first, so
+        // the offset keeps each port the same.
+        Some(self.on_host + (local - self.local.first()))
+    }
+}
+
+impl fmt::Display for Port {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.local.first() == self.local.last() {
+            write!(f, "{} -> {}:{}", self.local, self.address, self.on_host)
+        } else {
+            write!(f, "{} -> {}", self.local, self.address)
         }
     }
 }
@@ -690,6 +759,42 @@ mod tests {
 
     fn ports(first: u16, last: u16) -> PortRange {
         PortRange::new(first, last).unwrap()
+    }
+
+    const POSTGRES_HOST: Ipv4Addr = Ipv4Addr::new(10, 0, 5, 20);
+
+    #[test]
+    fn one_port_goes_to_its_host_and_port() {
+        let port = Port::new(ports(15432, 15432), POSTGRES_HOST, 5432).unwrap();
+        assert_eq!(port.destination_port_for(15432), Some(5432));
+        assert_eq!(port.to_string(), "15432 -> 10.0.5.20:5432");
+    }
+
+    #[test]
+    fn a_range_goes_to_the_same_ports() {
+        let port = Port::new(ports(9000, 9009), Ipv4Addr::new(10, 0, 5, 30), 9000).unwrap();
+        assert_eq!(port.destination_port_for(9000), Some(9000));
+        assert_eq!(port.destination_port_for(9007), Some(9007));
+        assert_eq!(port.to_string(), "9000-9009 -> 10.0.5.30");
+    }
+
+    #[test]
+    fn a_range_to_one_other_port_is_refused() {
+        assert_eq!(
+            Port::new(ports(9000, 9009), POSTGRES_HOST, 5432),
+            Err(PolicyError::RangeToOnePort {
+                local: ports(9000, 9009),
+                port: 5432
+            })
+        );
+        assert!(Port::new(ports(15432, 15432), POSTGRES_HOST, 0).is_err());
+    }
+
+    #[test]
+    fn a_local_port_outside_the_port_goes_nowhere() {
+        let port = Port::new(ports(9000, 9009), POSTGRES_HOST, 9000).unwrap();
+        assert_eq!(port.destination_port_for(8999), None);
+        assert_eq!(port.destination_port_for(9010), None);
     }
 
     fn tcp(last_octet: u8, port: u16) -> Grant {

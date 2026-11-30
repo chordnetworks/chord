@@ -5,7 +5,7 @@
 //! chord connector run | enroll <token> | uninstall
 //! chord relay run
 //! chord ca init | issue connector | issue relay | sign
-//! chord server init | run | add <name>
+//! chord server init | run | add <name> [--ssh <destination>] | allow | port
 //! chord status
 //! chord version
 //! ```
@@ -19,6 +19,7 @@
 //! machine and the program, not one role.
 
 mod server;
+mod ssh;
 
 use std::ffi::OsString;
 use std::path::PathBuf;

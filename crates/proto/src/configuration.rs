@@ -4,7 +4,8 @@
 //! Chord's own types: relays as [`HttpsUrl`]s, the connector's network as an
 //! [`OverlayNetwork`] and its address in it as an [`OverlayAddress`], what
 //! it may reach and who may reach it as a [`ConnectorPolicy`], the roots as
-//! [`TrustAnchors`]. The control plane builds
+//! [`TrustAnchors`], and the local ports it listens on in proxy mode as
+//! [`Port`]s. The control plane builds
 //! one and signs it; the agent receives one from a verified document. Neither
 //! ever handles the protobuf message it travels as — that conversion happens
 //! here, once, in both directions.
@@ -18,7 +19,7 @@ use std::net::Ipv4Addr;
 
 use chord_common::{
     ConnectorPolicy, Grant, GrantProtocol, HttpsUrl, OverlayAddress, OverlayNetwork,
-    OverlayNetworkError, PolicyError, PortRange,
+    OverlayNetworkError, PolicyError, Port, PortRange,
 };
 use chord_identity::{AnchorError, TrustAnchors};
 use thiserror::Error;
@@ -103,7 +104,7 @@ impl RenewalOverrides {
     }
 }
 
-/// Everything a desired-state document tells one connector, schema 1 to 4.
+/// Everything a desired-state document tells one connector, schema 1 to 5.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConnectorConfiguration {
     relays: Vec<HttpsUrl>,
@@ -112,9 +113,14 @@ pub struct ConnectorConfiguration {
     policy: ConnectorPolicy,
     trust_anchors: TrustAnchors,
     renewal: RenewalOverrides,
+    ports: Vec<Port>,
 }
 
 impl ConnectorConfiguration {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one argument per field of the document, each checked here"
+    )]
     pub fn new(
         relays: Vec<HttpsUrl>,
         overlay_network: OverlayNetwork,
@@ -122,6 +128,7 @@ impl ConnectorConfiguration {
         policy: ConnectorPolicy,
         trust_anchors: TrustAnchors,
         renewal: RenewalOverrides,
+        ports: Vec<Port>,
     ) -> Result<Self, ConfigurationError> {
         if relays.is_empty() {
             return Err(ConfigurationError::NoRelays);
@@ -143,6 +150,7 @@ impl ConnectorConfiguration {
             policy,
             trust_anchors,
             renewal,
+            ports,
         })
     }
 
@@ -180,6 +188,13 @@ impl ConnectorConfiguration {
         self.renewal
     }
 
+    /// The local ports this connector listens on in proxy mode, each
+    /// standing for a host and port. A port permits nothing: what it
+    /// carries is checked against the policy like any other packet.
+    pub fn ports(&self) -> &[Port] {
+        &self.ports
+    }
+
     /// The protobuf message this configuration travels as.
     pub(crate) fn to_wire(&self) -> v1::DesiredState {
         v1::DesiredState {
@@ -200,6 +215,7 @@ impl ConnectorConfiguration {
                 range: self.overlay_network.range().to_string(),
             }),
             policy: Some(policy_to_wire(&self.policy)),
+            ports: self.ports.iter().map(port_to_wire).collect(),
         }
     }
 
@@ -234,6 +250,11 @@ impl ConnectorConfiguration {
                 .map_err(|_| ConfigurationError::BadRenewalPoint(percent))
                 .and_then(RenewalOverrides::renew_at_percent_of_lifetime)?,
         };
+        let ports = wire
+            .ports
+            .into_iter()
+            .map(port_from_wire)
+            .collect::<Result<Vec<_>, _>>()?;
         Self::new(
             relays,
             overlay_network,
@@ -241,6 +262,7 @@ impl ConnectorConfiguration {
             policy,
             trust_anchors,
             renewal,
+            ports,
         )
     }
 }
@@ -338,6 +360,36 @@ fn grant_from_wire(wire: v1::Grant) -> Result<Grant, ConfigurationError> {
 }
 
 fn port_range_from_wire(wire: v1::PortRange) -> Result<PortRange, ConfigurationError> {
-    let port = |number: u32| u16::try_from(number).map_err(|_| ConfigurationError::BadPort(number));
-    Ok(PortRange::new(port(wire.first)?, port(wire.last)?)?)
+    Ok(PortRange::new(
+        port_from_number(wire.first)?,
+        port_from_number(wire.last)?,
+    )?)
+}
+
+fn port_from_number(number: u32) -> Result<u16, ConfigurationError> {
+    u16::try_from(number).map_err(|_| ConfigurationError::BadPort(number))
+}
+
+fn port_to_wire(port: &Port) -> v1::Port {
+    v1::Port {
+        local: Some(v1::PortRange {
+            first: u32::from(port.local().first()),
+            last: u32::from(port.local().last()),
+        }),
+        address: port.address().to_string(),
+        port: u32::from(port.port()),
+    }
+}
+
+fn port_from_wire(wire: v1::Port) -> Result<Port, ConfigurationError> {
+    // A port with no local ports listens on nothing: refused, as port 0 is.
+    let local = wire.local.ok_or(ConfigurationError::BadPort(0))?;
+    let Ok(address) = wire.address.parse::<Ipv4Addr>() else {
+        return Err(ConfigurationError::BadAddress(wire.address));
+    };
+    Ok(Port::new(
+        port_range_from_wire(local)?,
+        address,
+        port_from_number(wire.port)?,
+    )?)
 }

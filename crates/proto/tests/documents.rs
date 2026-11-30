@@ -16,7 +16,7 @@ use boring::sha::sha256;
 use chord_ca::{DevPki, DevPkiOptions, IdentityShape, pki_files};
 use chord_common::identity::identity_files;
 use chord_common::{ConnectorId, TrustDomain};
-use chord_common::{ConnectorPolicy, Grant, GrantProtocol, PortRange};
+use chord_common::{ConnectorPolicy, Grant, GrantProtocol, Port, PortRange};
 use chord_common::{HttpsUrl, OverlayAddress, OverlayNetwork};
 use chord_identity::issuance::{common_name, random_serial};
 use chord_identity::{
@@ -96,6 +96,7 @@ fn configuration(pki: &DevPki) -> ConnectorConfiguration {
         policy(),
         anchors(pki),
         RenewalOverrides::none(),
+        Vec::new(),
     )
     .unwrap()
 }
@@ -110,6 +111,7 @@ fn configuration_reaching_behind(pki: &DevPki) -> ConnectorConfiguration {
         policy_reaching_behind(),
         anchors(pki),
         RenewalOverrides::none(),
+        Vec::new(),
     )
     .unwrap()
 }
@@ -583,14 +585,14 @@ fn a_document_in_an_unknown_schema_is_refused_as_such() {
     let resigned = resign(&pki, |document| {
         for (label, value) in &mut document.protected.header.rest {
             if *label == coset::Label::Text("chord.schema".to_owned()) {
-                *value = coset::cbor::Value::from(5_u64);
+                *value = coset::cbor::Value::from(6_u64);
             }
         }
     });
 
     let error = refusal(verifier(&pki).verify(&resigned, connector(A)));
     assert!(
-        matches!(error, DocumentError::UnsupportedSchema(5)),
+        matches!(error, DocumentError::UnsupportedSchema(6)),
         "{error}"
     );
     assert_eq!(error.ack_result(), AckResult::RejectedSchema);
@@ -700,6 +702,54 @@ fn a_document_naming_a_range_is_schema_2_and_keeps_its_range() {
     assert_eq!(grant.range_behind(), Some(BEHIND.parse().unwrap()));
 }
 
+/// Local ports need schema 5, which an older agent refuses whole rather than
+/// running without the ports it was given. A configuration with none keeps
+/// the schema it had.
+#[test]
+fn a_document_with_ports_is_schema_5_and_keeps_them() {
+    let pki = fresh_pki();
+    let port = |first, last, host: [u8; 4], on_host| {
+        Port::new(
+            PortRange::new(first, last).unwrap(),
+            Ipv4Addr::from(host),
+            on_host,
+        )
+        .unwrap()
+    };
+    let ports = vec![
+        port(15432, 15432, [10, 0, 5, 20], 5432),
+        port(9000, 9009, [10, 0, 5, 30], 9000),
+    ];
+    let without = configuration(&pki);
+    let with = ConnectorConfiguration::new(
+        without.relays().to_vec(),
+        without.overlay_network(),
+        without.overlay_address(),
+        without.policy().clone(),
+        without.trust_anchors().clone(),
+        without.renewal(),
+        ports.clone(),
+    )
+    .unwrap();
+
+    let bytes = signer(&pki).sign(&with, connector(A), 1).unwrap().bytes;
+    assert_eq!(schema_of(&bytes), coset::cbor::Value::from(5_u64));
+    let verified = verifier(&pki).verify(&bytes, connector(A)).unwrap();
+    assert_eq!(verified.configuration, with);
+    assert_eq!(verified.configuration.ports(), ports);
+
+    let bytes = signer(&pki).sign(&without, connector(A), 1).unwrap().bytes;
+    assert_eq!(schema_of(&bytes), coset::cbor::Value::from(1_u64));
+    assert_eq!(
+        verifier(&pki)
+            .verify(&bytes, connector(A))
+            .unwrap()
+            .configuration
+            .ports(),
+        []
+    );
+}
+
 /// Globex's network, into which connector A may reach a range behind
 /// connector 100.97.0.3.
 fn globex() -> OverlayNetwork {
@@ -727,6 +777,7 @@ fn a_document_with_a_grant_into_another_network_is_schema_4_and_keeps_it() {
         policy.clone(),
         anchors(&pki),
         RenewalOverrides::none(),
+        Vec::new(),
     )
     .unwrap();
     let bytes = signer(&pki)
@@ -919,6 +970,7 @@ fn a_configuration_refuses_values_no_agent_could_use() {
             policy,
             anchors(&pki),
             RenewalOverrides::none(),
+            Vec::new(),
         )
     };
     let with = |relays, address| with_policy(relays, address, ConnectorPolicy::none());

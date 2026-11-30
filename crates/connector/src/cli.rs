@@ -2,25 +2,27 @@
 //! hands them over.
 //!
 //! `run` joins this machine to the overlay network and keeps it there;
-//! `join` puts it on Chord, from the one file `chord server add` wrote or
-//! from the token the Console shows, and then runs; `enroll` only gets this
+//! `join` puts it on Chord, from the one file `chord server add` wrote (or
+//! that file on standard input) or from the token the Console shows, and
+//! then runs unless told not to; `enroll` only gets this
 //! machine its identity, as `run` would first, and is kept for what already
 //! uses it but left out of the help; `uninstall` removes what `run` set up.
 //! Tracing is the caller's: the `chord` binary starts it once for every role.
 
 use std::ffi::OsString;
+use std::io::Read;
 use std::path::Path;
 
 use anyhow::Result;
 use clap::Parser;
 
 use crate::config::{
-    AgentConfig, DEFAULT_IDENTITY_DIR, EnrollArgs, EnrollConfig, JoinArgs, ResolvedAgentConfig,
-    UninstallArgs,
+    AgentConfig, ConnectorMode, DEFAULT_IDENTITY_DIR, EnrollArgs, EnrollConfig, JoinArgs,
+    ResolvedAgentConfig, UninstallArgs,
 };
 use crate::identity::IdentityStore;
 use crate::join::{JoinError, Joining, joined_name};
-use crate::join_token::{JoinToken, JoinTokenError};
+use crate::join_token::{JoinToken, JoinTokenError, keep_mode};
 use crate::node::{OverlayNode, ensure_identity, restore_identity};
 
 #[derive(Debug, Parser)]
@@ -59,7 +61,7 @@ pub async fn run(args: Vec<OsString>) -> Result<()> {
     );
     match command {
         ConnectorCommand::Run(config) => run_until_stopped(config.resolve()?).await,
-        ConnectorCommand::Join(args) => join(args).await,
+        ConnectorCommand::Join(args) => join(args, std::io::stdin()).await,
         ConnectorCommand::Enroll(args) => enroll(args.resolve()?).await,
         ConnectorCommand::Uninstall(args) => {
             crate::uninstall::uninstall(&args.resolve()).await?;
@@ -70,20 +72,44 @@ pub async fn run(args: Vec<OsString>) -> Result<()> {
 
 /// What `join` was given: a file `chord server add` wrote, or a token.
 enum Joinable {
-    File { file: String, joining: Joining },
+    File { from: FileSource, joining: Joining },
     Token(JoinToken),
 }
 
-/// A path to a file that exists is a file; anything else is read as a
-/// token. Neither is refused in a sentence that names both.
-fn what_to_join(given: &str) -> Result<Joinable> {
+/// Where the file `chord server add` wrote came from.
+enum FileSource {
+    Path(String),
+    /// `-`: piped in, as `chord server add --ssh` sends it, so nothing was
+    /// written on this machine that needs deleting.
+    StandardInput,
+}
+
+/// What `join` is given to read the file from standard input.
+const STANDARD_INPUT: &str = "-";
+
+/// `-` is the file on `standard_input`; a path to a file that exists is a
+/// file; anything else is read as a token. Neither is refused in a sentence
+/// that names both.
+fn what_to_join(given: &str, mut standard_input: impl Read) -> Result<Joinable> {
+    if given == STANDARD_INPUT {
+        let mut text = String::new();
+        standard_input
+            .read_to_string(&mut text)
+            .map_err(|error| anyhow::anyhow!("cannot read standard input: {error}"))?;
+        let joining = Joining::from_text(&text)
+            .map_err(|error| anyhow::anyhow!("standard input: {error}"))?;
+        return Ok(Joinable::File {
+            from: FileSource::StandardInput,
+            joining,
+        });
+    }
     if Path::new(given).is_file() {
         let text = std::fs::read_to_string(given)
             .map_err(|error| anyhow::anyhow!("cannot read {given}: {error}"))?;
         let joining =
             Joining::from_text(&text).map_err(|error| anyhow::anyhow!("{given}: {error}"))?;
         return Ok(Joinable::File {
-            file: given.to_owned(),
+            from: FileSource::Path(given.to_owned()),
             joining,
         });
     }
@@ -107,29 +133,38 @@ fn shortened(given: &str) -> String {
     }
 }
 
-async fn join(args: JoinArgs) -> Result<()> {
-    match what_to_join(&args.file_or_token)? {
-        Joinable::File { file, joining } => join_from_file(&file, &joining, args).await,
+async fn join(args: JoinArgs, standard_input: impl Read) -> Result<()> {
+    match what_to_join(&args.file_or_token, standard_input)? {
+        Joinable::File { from, joining } => join_from_file(&from, &joining, args).await,
         Joinable::Token(token) => join_with_token(&token, args).await,
     }
 }
 
 /// Checks the file, keeps what it holds in the identity directory, says so,
-/// and runs from there. Nothing is written unless the whole file checks out
-/// and the directory holds no connector yet.
-async fn join_from_file(file: &str, joining: &Joining, args: JoinArgs) -> Result<()> {
+/// and runs from there unless `--no-start` says not to. Nothing is written
+/// unless the whole file checks out and the directory holds no connector
+/// yet.
+async fn join_from_file(from: &FileSource, joining: &Joining, args: JoinArgs) -> Result<()> {
     joining.write_into(&args.identity_dir)?;
+    keep_mode(&args.identity_dir, args.mode)?;
 
     let name = &joining.name;
     let dir = args.identity_dir.display();
-    println!("{name} joined from a file: its private key came in the file.");
+    let mode = in_mode(args.mode);
+    println!("{name} joined from a file{mode}: its private key came in the file.");
     println!("{name} has joined, and is kept in {dir}.");
-    println!("Delete {file} now: it holds {name}'s private key.");
-    say_how_to_start(name, &args.identity_dir);
+    if let FileSource::Path(file) = from {
+        println!("Delete {file} now: it holds {name}'s private key.");
+    }
+    say_how_to_start(name, &args.identity_dir, args.mode);
+    if args.no_start {
+        return Ok(());
+    }
 
     run_until_stopped(ResolvedAgentConfig::joined(
         args.identity_dir,
         args.interface,
+        args.mode,
         None,
     ))
     .await
@@ -146,6 +181,7 @@ async fn join_with_token(token: &JoinToken, args: JoinArgs) -> Result<()> {
         token,
         args.identity_dir.clone(),
         args.interface,
+        args.mode,
         args.identity_secret.as_deref(),
     )?;
     let store = IdentityStore::new(&args.identity_dir);
@@ -161,8 +197,9 @@ async fn join_with_token(token: &JoinToken, args: JoinArgs) -> Result<()> {
 
     let name = &token.name;
     let dir = args.identity_dir.display();
+    let mode = in_mode(args.mode);
     println!(
-        "{name} is joining with a token: its private key is made on this machine and never leaves it."
+        "{name} is joining with a token{mode}: its private key is made on this machine and never leaves it."
     );
     // Written whether or not it enrolls: a pod moved to another node gets its
     // identity back from its secret, but not the root it trusts Chord through.
@@ -177,19 +214,37 @@ async fn join_with_token(token: &JoinToken, args: JoinArgs) -> Result<()> {
         println!("{name} has joined, and is kept in {dir}. The token is now used up.");
     }
     token.keep_beside(&args.identity_dir)?;
-    say_how_to_start(name, &args.identity_dir);
+    keep_mode(&args.identity_dir, args.mode)?;
+    say_how_to_start(name, &args.identity_dir, args.mode);
+    if args.no_start {
+        return Ok(());
+    }
 
     run_until_stopped(config).await
 }
 
-fn say_how_to_start(name: &str, identity_dir: &Path) {
+/// What a join's first line adds about the mode: nothing for TUN mode, so
+/// its output is what it always was.
+fn in_mode(mode: ConnectorMode) -> &'static str {
+    match mode {
+        ConnectorMode::Tun => "",
+        ConnectorMode::Proxy => ", in proxy mode",
+    }
+}
+
+fn say_how_to_start(name: &str, identity_dir: &Path, mode: ConnectorMode) {
+    // Proxy mode runs as an ordinary user; only TUN mode needs root.
+    let sudo = match mode {
+        ConnectorMode::Tun => "sudo ",
+        ConnectorMode::Proxy => "",
+    };
     println!();
     println!("From now on, start {name} with:");
     if identity_dir == Path::new(DEFAULT_IDENTITY_DIR) {
-        println!("  sudo chord connector run");
+        println!("  {sudo}chord connector run");
     } else {
         println!(
-            "  sudo chord connector run --identity-dir {}",
+            "  {sudo}chord connector run --identity-dir {}",
             identity_dir.display()
         );
     }
@@ -247,7 +302,7 @@ mod tests {
             std::env::temp_dir().join(format!("chord-cli-{}-web-1.join", std::process::id()));
         std::fs::write(&path, "not a join file").unwrap();
         // A file is read as a file, so what is wrong is said about the file.
-        let error = what_to_join(path.to_str().unwrap())
+        let error = what_to_join(path.to_str().unwrap(), std::io::empty())
             .err()
             .unwrap()
             .to_string();
@@ -259,17 +314,109 @@ mod tests {
 
     #[test]
     fn anything_else_is_read_as_a_token() {
-        let error = what_to_join("chord_join_!!!!").err().unwrap().to_string();
+        let error = what_to_join("chord_join_!!!!", std::io::empty())
+            .err()
+            .unwrap()
+            .to_string();
         assert!(error.contains("token is damaged"), "{error}");
     }
 
     #[test]
     fn neither_a_file_nor_a_token_says_so() {
-        let error = what_to_join("web-1.jion").err().unwrap().to_string();
+        let error = what_to_join("web-1.jion", std::io::empty())
+            .err()
+            .unwrap()
+            .to_string();
         assert_eq!(
             error,
             "web-1.jion is neither a file here nor a token: give the file `chord server add` \
              wrote, or the token the Console shows"
+        );
+    }
+
+    /// A folder of its own for each call, as tests run side by side.
+    fn scratch(name: &str) -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "chord-cli-{}-{name}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    /// The text `chord server add` would write for `name`, from a PKI of its
+    /// own.
+    fn join_file_for(name: &str) -> String {
+        use std::time::Duration;
+
+        use chord_ca::{DevPki, DevPkiOptions};
+        use chord_common::{ConnectorId, TrustDomain};
+
+        let pki = DevPki::create(
+            &scratch(&format!("{name}-pki")),
+            &DevPkiOptions {
+                trust_domain: TrustDomain::parse(TrustDomain::DEVELOPMENT).unwrap(),
+                server_names: vec!["localhost".to_owned()],
+                server_addresses: vec![std::net::Ipv4Addr::LOCALHOST.into()],
+            },
+        )
+        .unwrap();
+        let identity = pki
+            .identity_lasting(
+                ConnectorId::parse("00000000-0000-4000-8000-00000000000a").unwrap(),
+                Duration::from_secs(60 * 60),
+            )
+            .unwrap();
+        Joining {
+            name: name.to_owned(),
+            private_key_pem: identity.private_key_pem,
+            certificate_pem: identity.certificate_pem,
+            trust_bundle_pem: identity.trust_bundle_pem,
+            signed: b"SIGNED".to_vec(),
+        }
+        .to_text()
+    }
+
+    #[test]
+    fn a_dash_reads_the_file_from_standard_input() {
+        let text = join_file_for("web-1");
+        let Joinable::File { from, joining } = what_to_join("-", text.as_bytes()).unwrap() else {
+            unreachable!("standard input was not read as a file");
+        };
+        assert!(matches!(from, FileSource::StandardInput));
+        assert_eq!(joining.name, "web-1");
+
+        let error = what_to_join("-", &b"not a join file"[..])
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.starts_with("standard input: "), "{error}");
+    }
+
+    /// `--no-start` joins and returns, leaving what `run` starts from.
+    #[tokio::test]
+    async fn no_start_joins_and_returns() {
+        let dir = scratch("no-start");
+        let ConnectorCommand::Join(args) = ConnectorCommand::parse_from([
+            "chord connector",
+            "join",
+            "-",
+            "--no-start",
+            "--identity-dir",
+            dir.to_str().unwrap(),
+        ]) else {
+            unreachable!("not read as join");
+        };
+        join(args, join_file_for("web-1").as_bytes()).await.unwrap();
+
+        assert!(ResolvedAgentConfig::has_joined(&dir));
+        assert_eq!(
+            std::fs::read(dir.join(chord_common::identity::identity_files::SIGNED_PERMISSIONS))
+                .unwrap(),
+            b"SIGNED"
         );
     }
 }

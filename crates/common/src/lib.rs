@@ -39,7 +39,7 @@ pub use ip::{
 };
 pub use packet::{IpPacket, IpProtocol, MAX_PACKET_SIZE, OVERLAY_MTU, Transport};
 pub use policy::{
-    ConnectorPolicy, Grant, GrantProtocol, PacketFilter, PolicyError, PortRange, Refusal,
+    ConnectorPolicy, Grant, GrantProtocol, PacketFilter, PolicyError, Port, PortRange, Refusal,
     RefusalNotices,
 };
 pub use route::Route;

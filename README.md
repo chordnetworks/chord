@@ -25,20 +25,22 @@ can and cannot see.
 With no Chord service at all: one command sets up the machine that signs and
 relays, a second starts the relay, and then you add two connectors and say
 what may reach what. Everything runs in containers on one machine with
-Docker, Linux or macOS alike, and takes a few minutes once the first build
-is done.
+Docker, Linux or macOS alike, and needs no build: it runs Chord's released
+image.
 
-**1. Build `chord`.** It is linked statically, so the one file runs on any
-Linux of your machine's processor. `c` runs it once in a throwaway Alpine
-container with the folder `quickstart` as its working directory, and
+**1. Get `chord`.** Set where the downloads and the image are. Until
+Chord's first public release, `scripts/release/public.sh` prints both
+lines. The image holds the same released program as the download, and its
+entrypoint is `chord`. `c` runs it once in a throwaway container with
 `quickstart/chord` as `/var/lib/chord`, the folder Chord keeps its
 certificates and permissions in.
 
 ```bash
-docker buildx build --output type=local,dest=quickstart/bin .   # several minutes the first time
-cd quickstart
-mkdir chord
-c() { docker run --rm -v "$PWD:/work" -v "$PWD/chord:/var/lib/chord" -w /work alpine:3.23 /work/bin/chord "$@"; }
+DOWNLOADS=http://localhost:8090
+IMAGE=localhost:5050/chord:0.1.0
+docker pull "$IMAGE"
+mkdir -p quickstart/chord && cd quickstart
+c() { docker run --rm -v "$PWD/chord:/var/lib/chord" "$IMAGE" "$@"; }
 c version
 ```
 
@@ -65,7 +67,7 @@ Run it again and it says the folder is already set up, and changes nothing.
 ```bash
 docker network create chord-quickstart
 docker run -d --name relay --network chord-quickstart \
-  -v "$PWD:/work" -v "$PWD/chord:/var/lib/chord" alpine:3.23 /work/bin/chord server run
+  -v "$PWD/chord:/var/lib/chord" "$IMAGE" server run
 docker logs relay      # serving no connectors yet
 ```
 
@@ -82,18 +84,30 @@ c server add web-1
 #  Everything web-1 needs to join is in this one file. It holds web-1's private key, so copy it to web-1 only by a way you trust:
 #    /var/lib/chord/connectors/web-1.join
 #
-#  Restart the relay, so it admits web-1. Then, on web-1, wherever you copied the file to:
+#  The relay admits web-1 as soon as the file is signed, so there is nothing to restart. On web-1, wherever you copied the file to:
 #    sudo chord connector join web-1.join
 #
 #  Once web-1 has joined, delete the file on both machines.
 #
 #  web-1 can reach nothing, and nothing can reach it, until a permission in permissions.toml says so.
 c server add db-1      # 100.96.0.3
-docker restart relay
 ```
 
 Run `c server add web-1` again and it says web-1 already exists, and
 changes nothing.
+
+Or, if you can SSH to the machine: `chord server add web-1 --ssh web-1`.
+It adds web-1 as above, then, through your own `ssh`, joins it with the
+file sent straight in, and makes the connector a service that comes back
+after a reboot. `chord` must already be on the machine (it installs
+nothing itself, until the one-line download exists). It says what it is
+about to do and asks `Continue? [y/N]` (`--yes` skips the question), and
+the last line is `web-1 is connected.` The file holds web-1's private key,
+so it goes up into a temporary file only you can read, which is removed in
+the same command that uses it. `sudo` may ask for your password; twice if
+your login cannot read the machine's journal. If a step fails, it says which and why, and puts `permissions.toml`
+and `permissions.signed` back as they were, so you can run it again. (If
+the machine had already joined, it also says what to remove there.)
 
 Each connector here is a machine of its own: a container with its own
 folder, `web-1/` or `db-1/`, as its `/var/lib/chord`. `copy` copies a file
@@ -103,7 +117,7 @@ the files are root's), and `machine` starts one running `chord connector`.
 ```bash
 copy() { docker run --rm -v "$PWD:/w" alpine:3.23 sh -c "mkdir -p \"\$(dirname /w/$2)\" && cp /w/chord/$1 /w/$2"; }
 machine() { docker run -d --name "$1" --network chord-quickstart --cap-add NET_ADMIN --device /dev/net/tun \
-  -v "$PWD:/work" -v "$PWD/$1:/var/lib/chord" -w /work alpine:3.23 /work/bin/chord connector "${@:2}"; }
+  -v "$PWD/$1:/var/lib/chord" "$IMAGE" connector "${@:2}"; }
 
 for n in web-1 db-1; do
   copy connectors/$n.join $n/$n.join
@@ -126,10 +140,11 @@ joined already, and changes nothing.
 **5. What may reach what.** `chord server allow` lets one connector reach
 another, one way. This one lets `web-1` ping `db-1`, and nothing else. It
 adds the permission to `chord/permissions.toml`, signs the file again, and
-says where the new signed file goes on the two machines. Copy it there,
-restart the relay so it reads the file again, and start the two machines
-again: from now on with `chord connector run` alone. (A container would run
-`join` again if restarted, so each is replaced, as a machine is rebooted.)
+says where the new signed file goes on the two machines. The relay reads
+the signed file again by itself as soon as it changes. Copy it to the two
+machines and start them again: from now on with `chord connector run`
+alone. (A container would run `join` again if restarted, so each is
+replaced, as a machine is rebooted.)
 
 ```bash
 c server allow web-1 db-1 --icmp
@@ -142,11 +157,10 @@ c server allow web-1 db-1 --icmp
 #  to this place on each of their machines:
 #    /var/lib/chord/identity/permissions.signed
 #
-#  Then restart the relay, and then web-1 and db-1.
+#  Then restart web-1 and db-1.
 restart() {
   for n in web-1 db-1; do copy permissions.signed $n/identity/permissions.signed; done
   docker rm -f web-1 db-1 >/dev/null
-  docker restart relay
   for n in web-1 db-1; do machine $n run; done
 }
 restart
@@ -157,7 +171,17 @@ every port), `--any` for every protocol and port, and `--behind
 10.0.5.0/24` for a range of machines behind the destination connector that
 run nothing themselves. Allowing the same two connectors on the same
 protocol again adds the new ports to that permission. A mistyped name or
-port is refused before anything changes.
+port is refused before anything changes. A machine added with `--ssh` gets
+the new signed file put in place and is restarted for you; `allow` says so
+beside each one, and says how to copy and restart by hand only for the
+machines added the other way.
+
+`chord server port` gives a connector a port that stands for a host in
+another network: `c server port web-1 15432 10.0.5.20:5432` makes port
+15432 on `web-1` reach port 5432 on `10.0.5.20`. A run of ports, such as
+`9000-9009 10.0.5.30`, reaches the same port on the host. It adds the port
+to `chord/permissions.toml` and signs the file again, and the port carries
+nothing until a permission from `web-1` covers that host.
 
 Traffic crosses, and only where permitted:
 
@@ -165,12 +189,11 @@ Traffic crosses, and only where permitted:
 docker exec web-1 ping -c 2 100.96.0.3        # answered: web-1 may reach db-1
 docker exec db-1 ping -c 2 -W 2 100.96.0.2    # 100% packet loss: nothing lets db-1 reach web-1
 docker logs db-1 2>&1 | grep refused          # the connector says why
-docker exec web-1 /work/bin/chord status --identity-dir /var/lib/chord/identity
+docker exec web-1 chord status --identity-dir /var/lib/chord/identity
 ```
 
-**6. Changing it.** Allow the other way, then copy the file, restart the
-relay and the two connectors, as `allow` says. Nothing changes until you
-do.
+**6. Changing it.** Allow the other way, then copy the file and restart
+the two connectors, as `allow` says. Nothing changes until you do.
 
 ```bash
 c server allow db-1 web-1 --icmp
@@ -188,8 +211,16 @@ docker run --rm -v "$PWD:/w" alpine:3.23 rm -rf /w/chord /w/web-1 /w/db-1   # ro
 cd .. && rm -rf quickstart
 ```
 
-On real machines the commands are the same without the containers. On the
-machine your connectors can reach, `sudo chord server init --address
+On real machines the commands are the same without the containers. On each
+machine, first get `chord`:
+
+```bash
+curl -fsSL "$DOWNLOADS/install.sh" | sh
+chord version
+```
+
+It checks the download before it installs anything, and puts `chord` in
+`/usr/local/bin`. Then, on the machine your connectors can reach, `sudo chord server init --address
 relay.example.com`, then `sudo chord server run`; the relay listens on UDP
 port 443. Add each connector there with `sudo chord server add <name>`,
 copy the one file it prints to the connector's machine, with `chord`, and
@@ -209,24 +240,54 @@ by trading a one-time token for it. Its private key is made on the machine
 and never leaves it, and the cloud renews its certificate before it
 expires.
 
-Build `chord` as in step 1 (`docker buildx build --output type=local,dest=bin .`
-writes `bin/chord`), copy it to the Linux machine that is to join, and
-there:
+On the Linux machine that is to join, get `chord` and join. (`DOWNLOADS` is
+as in step 1 above.)
 
 ```bash
+curl -fsSL "$DOWNLOADS/install.sh" | sh
 # The Console shows this command, with the token, when you create a connector.
-sudo ./chord connector join chord_join_…
+sudo chord connector join chord_join_…
 ```
 
 It joins, says so, and runs. The token works once; from then on, and after
 a reboot, start it with:
 
 ```bash
-sudo ./chord connector run
+sudo chord connector run
+```
+
+Where root or a privileged container is refused, join in proxy mode
+instead. It makes no network interface and needs nothing from the machine:
+
+```bash
+chord connector join chord_join_… --mode proxy --identity-dir ~/.chord
+chord connector run --identity-dir ~/.chord      # every start after
 ```
 
 `chord status --identity-dir /var/lib/chord/identity` says which connector
 the machine is, when its certificate expires, and its address.
+
+## Building from source
+
+To run what you built instead of a release, build `chord` (it is linked
+statically, so the one file runs on any Linux of your machine's processor):
+
+```bash
+docker buildx build --output type=local,dest=bin .   # several minutes the first time
+```
+
+That writes `bin/chord`. For the self-hosted quickstart, define `c` and
+`machine` to run it in a plain Alpine container, in place of the image, and
+use `/work/bin/chord` where the quickstart says `chord` inside a container:
+
+```bash
+c() { docker run --rm -v "$PWD:/work" -v "$PWD/chord:/var/lib/chord" -w /work alpine:3.23 /work/bin/chord "$@"; }
+machine() { docker run -d --name "$1" --network chord-quickstart --cap-add NET_ADMIN --device /dev/net/tun \
+  -v "$PWD:/work" -v "$PWD/$1:/var/lib/chord" -w /work alpine:3.23 /work/bin/chord connector "${@:2}"; }
+```
+
+The relay in step 3 runs the same way: `alpine:3.23 /work/bin/chord server
+run`, with the same two folders mounted.
 
 ## Licence and trademark
 

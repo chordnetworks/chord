@@ -87,6 +87,7 @@ fn tell(documents: &HeldDocuments, pki: &TestPki, told: &Told) {
             policy.clone(),
             anchors.clone(),
             RenewalOverrides::none(),
+            Vec::new(),
         )
         .unwrap();
         documents.hold(&VerifiedDocument {
@@ -1997,4 +1998,305 @@ async fn an_agent_will_not_enroll_with_an_unverified_server() {
         matches!(result, Err(EnrollError::Unreachable(_))),
         "got {result:?}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Milestone A35: a connector in proxy mode needs no device and no privileges
+// ---------------------------------------------------------------------------
+
+use chord_ca::permissions::{Compiled, CompiledConnector};
+use chord_connector::config::{ConfigurationSource, ConnectorMode, ResolvedAgentConfig};
+use chord_connector::node::OverlayNode;
+
+/// The signed file `chord ca sign` would write for A alone: A in Acme at
+/// its address, using `relay`, with `policy` and `ports`.
+fn signed_file_for_a(
+    pki: &TestPki,
+    relay: &HttpsEndpoint,
+    policy: ConnectorPolicy,
+    ports: Vec<Port>,
+) -> Vec<u8> {
+    let compiled = Compiled {
+        network: acme(),
+        connectors: vec![CompiledConnector {
+            name: "a".to_owned(),
+            id: connector(CONNECTOR_A),
+            address: OverlayAddress::new(NODE_A),
+            relays: vec![HttpsUrl::parse(&relay.to_string()).unwrap()],
+            policy,
+            ports,
+            ssh: None,
+        }],
+    };
+    chord_ca::sign::sign(pki.pki.dir(), development(), &compiled, AN_HOUR).unwrap()
+}
+
+/// A in proxy mode, connected to `relay` from a signed file as `join`
+/// leaves it, with `policy` and `ports`. Not yet running.
+async fn proxy_mode_a(
+    pki: &TestPki,
+    relay: &HttpsEndpoint,
+    policy: ConnectorPolicy,
+    ports: Vec<Port>,
+) -> OverlayNode {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let name = format!("proxy-a-{}", NEXT.fetch_add(1, Ordering::Relaxed));
+    let dir = fresh_identity_dir(pki, &name);
+    pki.pki
+        .issue_identity(&dir, connector(CONNECTOR_A), &IdentityShape::Valid)
+        .unwrap();
+    let signed = pki.pki.dir().join(format!("{name}.signed"));
+    std::fs::write(&signed, signed_file_for_a(pki, relay, policy, ports)).unwrap();
+
+    timeout(
+        TEST_TIMEOUT,
+        OverlayNode::connect(ResolvedAgentConfig {
+            source: ConfigurationSource::SignedFile(signed),
+            relay_override: None,
+            interface_name: "chord0".to_owned(),
+            mode: ConnectorMode::Proxy,
+            tls: pki.tls_for(&dir),
+            identity_dir: dir,
+            identity_secret: None,
+            enrollment: None,
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+}
+
+/// A whole node in proxy mode, run from a signed file as `join` leaves it:
+/// it connects with no TUN device, and the stack inside it answers B's ping
+/// through the relay from A's address. Needs no root, so it runs anywhere.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_proxy_mode_node_is_pinged_through_the_relay() {
+    let pki = TestPki::new();
+    let (relay, stop_relay) = start_relay(&pki).await;
+
+    let node = proxy_mode_a(&pki, &relay, bound_both_ways_with(NODE_B), Vec::new()).await;
+    assert_eq!(node.address(), OverlayAddress::new(NODE_A));
+    let running = tokio::spawn(node.run());
+
+    let mut b = establish_tunnel(relay, &pki.b).await.unwrap();
+    let ping = icmp::echo_request(NODE_B, NODE_A, 0x0a35, 1, b"proxy mode");
+    b.send_packet(&ping).await.unwrap();
+    let reply = next_packet(&mut b).await;
+
+    assert_eq!(reply.source(), NODE_A);
+    assert_eq!(reply.destination(), NODE_B);
+    assert_eq!(icmp::echo_identity(&reply), Some((0x0a35, 1)));
+
+    running.abort();
+    close(b).await;
+    let _ = stop_relay.send(());
+}
+
+// ---------------------------------------------------------------------------
+// Milestone A36: a port on a connector is a host in the customer's network
+// ---------------------------------------------------------------------------
+
+use std::collections::VecDeque;
+
+use chord_common::Port;
+use smoltcp::iface::{Config, Interface, SocketSet};
+use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
+use smoltcp::socket::tcp;
+use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+/// The port on B that echoes, standing in for a database or web server.
+const ECHO_PORT: u16 = 7;
+
+/// A local port nothing listens on now. Another program could take it
+/// before the node does, but tests here run alone on their ports.
+fn free_local_port() -> u16 {
+    std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+/// `local` on A, standing for the echo port on B.
+fn port_to_b_echo(local: u16) -> Port {
+    Port::new(PortRange::new(local, local).unwrap(), NODE_B, ECHO_PORT).unwrap()
+}
+
+/// Packets between B's stack and B's tunnel.
+#[derive(Default)]
+struct Queues {
+    received: VecDeque<Vec<u8>>,
+    to_send: VecDeque<Vec<u8>>,
+}
+
+struct Received(Vec<u8>);
+struct Sending<'a>(&'a mut VecDeque<Vec<u8>>);
+
+impl RxToken for Received {
+    fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R {
+        f(&self.0)
+    }
+}
+
+impl TxToken for Sending<'_> {
+    fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
+        let mut packet = vec![0; len];
+        let result = f(&mut packet);
+        self.0.push_back(packet);
+        result
+    }
+}
+
+impl Device for Queues {
+    type RxToken<'a> = Received;
+    type TxToken<'a> = Sending<'a>;
+
+    fn receive(
+        &mut self,
+        _: smoltcp::time::Instant,
+    ) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
+        let packet = self.received.pop_front()?;
+        Some((Received(packet), Sending(&mut self.to_send)))
+    }
+
+    fn transmit(&mut self, _: smoltcp::time::Instant) -> Option<Self::TxToken<'_>> {
+        Some(Sending(&mut self.to_send))
+    }
+
+    fn capabilities(&self) -> DeviceCapabilities {
+        let mut capabilities = DeviceCapabilities::default();
+        capabilities.medium = Medium::Ip;
+        capabilities.max_transmission_unit = 1280;
+        capabilities
+    }
+}
+
+/// B as a machine with a TCP server on `ECHO_PORT` that sends back whatever
+/// it is sent, on a stack of its own carried by B's tunnel. Runs until the
+/// task is ended.
+async fn echo_as_b(mut tunnel: ConnectIpTunnel) {
+    let mut queues = Queues::default();
+    let now = smoltcp::time::Instant::now;
+    let mut stack = Interface::new(Config::new(HardwareAddress::Ip), &mut queues, now());
+    stack.update_ip_addrs(|addresses| {
+        addresses
+            .push(IpCidr::new(IpAddress::Ipv4(NODE_B), 16))
+            .unwrap();
+    });
+    let mut sockets = SocketSet::new(Vec::new());
+    let server = sockets.add(tcp::Socket::new(
+        tcp::SocketBuffer::new(vec![0; 4096]),
+        tcp::SocketBuffer::new(vec![0; 4096]),
+    ));
+    loop {
+        stack.poll(now(), &mut queues, &mut sockets);
+        let socket = sockets.get_mut::<tcp::Socket>(server);
+        if !socket.is_open() {
+            socket.listen(ECHO_PORT).unwrap();
+        }
+        if socket.can_recv() && socket.can_send() {
+            let received = socket.recv(|bytes| (bytes.len(), bytes.to_vec())).unwrap();
+            socket.send_slice(&received).unwrap();
+        }
+        stack.poll(now(), &mut queues, &mut sockets);
+        while let Some(packet) = queues.to_send.pop_front() {
+            let packet = IpPacket::parse(Bytes::from(packet)).unwrap();
+            tunnel.send_packet(&packet).await.unwrap();
+        }
+
+        let wait = stack
+            .poll_delay(now(), &sockets)
+            .map_or(Duration::from_millis(50), Duration::from)
+            .min(Duration::from_millis(50));
+        if let Ok(packet) = timeout(wait, tunnel.recv_packet()).await {
+            queues
+                .received
+                .push_back(packet.unwrap().as_bytes().to_vec());
+        }
+    }
+}
+
+/// Connects to `local` on this machine, waiting while A starts listening.
+async fn connect_to_local(local: u16) -> TcpStream {
+    timeout(TEST_TIMEOUT, async {
+        loop {
+            match TcpStream::connect((Ipv4Addr::LOCALHOST, local)).await {
+                Ok(stream) => return stream,
+                Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+            }
+        }
+    })
+    .await
+    .expect("A should listen on its port")
+}
+
+/// An application on A's machine connects to A's port as if it were the
+/// host, and what it sends reaches the echo on B through the relay and
+/// comes back. No device and no privileges, so it runs on a laptop.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_port_on_a_proxy_mode_node_reaches_b() {
+    let pki = TestPki::new();
+    let (relay, stop_relay) = start_relay(&pki).await;
+    let b = establish_tunnel(relay.clone(), &pki.b).await.unwrap();
+    let echo = tokio::spawn(echo_as_b(b));
+
+    let local = free_local_port();
+    let node = proxy_mode_a(
+        &pki,
+        &relay,
+        bound_both_ways_with(NODE_B),
+        vec![port_to_b_echo(local)],
+    )
+    .await;
+    let running = tokio::spawn(node.run());
+
+    let mut application = connect_to_local(local).await;
+    application.write_all(b"a port is a host").await.unwrap();
+    let mut echoed = [0; 16];
+    timeout(TEST_TIMEOUT, application.read_exact(&mut echoed))
+        .await
+        .expect("the echo should come back")
+        .unwrap();
+    assert_eq!(&echoed, b"a port is a host");
+
+    running.abort();
+    echo.abort();
+    let _ = stop_relay.send(());
+}
+
+/// A port permits nothing: with no permission to reach B, the connection
+/// the port accepts is ended at once, and nothing hangs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_port_without_a_permission_is_closed_at_once() {
+    let pki = TestPki::new();
+    let (relay, stop_relay) = start_relay_serving(&pki, no_bindings()).await;
+    let b = establish_tunnel(relay.clone(), &pki.b).await.unwrap();
+    let echo = tokio::spawn(echo_as_b(b));
+
+    let local = free_local_port();
+    let node = proxy_mode_a(
+        &pki,
+        &relay,
+        ConnectorPolicy::none(),
+        vec![port_to_b_echo(local)],
+    )
+    .await;
+    let running = tokio::spawn(node.run());
+
+    let mut application = connect_to_local(local).await;
+    let _ = application.write_all(b"anyone there?").await;
+    let mut buffer = [0; 16];
+    let ended = timeout(Duration::from_secs(1), application.read(&mut buffer))
+        .await
+        .expect("the connection should end within a second");
+    assert!(
+        matches!(ended, Ok(0) | Err(_)),
+        "nothing should come back: {ended:?}"
+    );
+
+    running.abort();
+    echo.abort();
+    let _ = stop_relay.send(());
 }

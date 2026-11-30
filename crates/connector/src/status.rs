@@ -156,6 +156,7 @@ mod tests {
             ConnectorPolicy::none(),
             anchors,
             RenewalOverrides::none(),
+            Vec::new(),
         )
         .unwrap();
         let document = DocumentSigner::new(&signing)

@@ -329,6 +329,7 @@ mod tests {
             ConnectorPolicy::none(),
             signing.anchors.clone(),
             RenewalOverrides::none(),
+            Vec::new(),
         )
         .unwrap();
         let signed = signing

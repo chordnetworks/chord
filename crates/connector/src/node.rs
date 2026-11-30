@@ -14,6 +14,14 @@
 //!
 //! Everything protocol- or OS-specific lives inside those neighbours.
 //!
+//! **Two modes.** In TUN mode the interface is `chord0`, a device the kernel
+//! routes through. In proxy mode it is a user-space stack in this process
+//! ([`UserSpaceInterface`]), which needs no privileges: there are then no
+//! kernel routes and nothing behind the machine is passed on to, so what is
+//! said below about routes and fronting is TUN mode's alone. Instead it
+//! listens on the ports its configuration names ([`Listeners`]), each
+//! carried through the same stack; TUN mode ignores them.
+//!
 //! **Which relay.** The control plane says, in a signed document the control
 //! session verifies and applies: a priority list of relays and the address
 //! this connector should have. The node waits for one — received now, or
@@ -65,7 +73,7 @@ use std::time::{Duration, Instant};
 
 use chord_common::{
     Backoff, ConnectorId, IpPacket, IpTunnel, NetworkInterface, OverlayAddress, OverlayNetwork,
-    Route, TransportError, icmp,
+    Port, Route, TransportError, icmp,
 };
 use chord_proto::v1::AckResult;
 use ipnet::Ipv4Net;
@@ -74,7 +82,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing::{debug, error, info, warn};
 
-use crate::config::{ConfigurationSource, ResolvedAgentConfig, UninstallConfig};
+use crate::config::{ConfigurationSource, ConnectorMode, ResolvedAgentConfig, UninstallConfig};
 use crate::control::{ControlSettings, keep_control_session};
 use crate::desired_state::ConfigurationKeeper;
 use crate::desired_state::ConfigurationWatch;
@@ -85,6 +93,7 @@ use crate::identity_secret::SecretError;
 use crate::local_policy::{LocalPolicy, Outgoing};
 use crate::masque::{ConnectIpTunnel, TunnelEvent};
 use crate::observed::TunnelStatus;
+use crate::ports::Listeners;
 use crate::relays::{OpenError, OpenedTunnel, RelayChoice, open_tunnel};
 use crate::renewal::{RenewalSettings, keep_renewed};
 use crate::routes::RouteSet;
@@ -92,6 +101,7 @@ use crate::signed_file;
 use crate::state::StateStore;
 use crate::tun::{TunConfig, TunInterface};
 use crate::uninstall::remove_everything;
+use crate::user_space::{SharedStack, UserSpaceInterface};
 
 const PING_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -175,16 +185,19 @@ pub struct OverlayNode {
     /// The tunnel carrying traffic, and the relay it is to.
     connection: OpenedTunnel,
     relays: RelayChoice,
-    interface: TunInterface,
+    interface: Interface,
     /// The kernel routes into the overlay, kept in step with the relay's
-    /// advertisements for as long as the node runs.
-    routes: RouteSet,
+    /// advertisements for as long as the node runs. None in proxy mode.
+    routes: Option<RouteSet>,
     /// What this machine may send, by its own copy of its policy.
     local_policy: LocalPolicy,
     /// The configuration in force, for what it says is behind this machine.
     configuration: ConfigurationWatch,
-    /// What this machine is set up to pass on to.
-    fronting: Fronting,
+    /// What this machine is set up to pass on to. None in proxy mode, which
+    /// cannot pass anything on.
+    fronting: Option<Fronting>,
+    /// What this machine does with the ports its configuration names.
+    ports: PortsHere,
     /// The ranges behind this machine last offered to the relay.
     offered: Vec<Route>,
     /// What the control session reports about the tunnel.
@@ -196,6 +209,54 @@ pub struct OverlayNode {
     /// Becomes true when the control session says this connector was deleted.
     removed: watch::Receiver<bool>,
     _background: BackgroundTasks,
+}
+
+/// Where packets for this machine are delivered and its own packets come
+/// from: the kernel, through `chord0`, or a stack in this process.
+#[derive(Debug)]
+enum Interface {
+    Tun(TunInterface),
+    /// Shared with the connections the ports open through it.
+    UserSpace(SharedStack),
+}
+
+impl Interface {
+    /// What the log calls it.
+    fn name(&self) -> &str {
+        match self {
+            Self::Tun(interface) => interface.name(),
+            Self::UserSpace(_) => "proxy mode",
+        }
+    }
+}
+
+impl NetworkInterface for Interface {
+    async fn read_packet(&mut self) -> Result<IpPacket, TransportError> {
+        match self {
+            Self::Tun(interface) => interface.read_packet().await,
+            Self::UserSpace(interface) => interface.read_packet().await,
+        }
+    }
+
+    async fn write_packet(&mut self, packet: &IpPacket) -> Result<(), TransportError> {
+        match self {
+            Self::Tun(interface) => interface.write_packet(packet).await,
+            Self::UserSpace(interface) => interface.write_packet(packet).await,
+        }
+    }
+}
+
+/// What `attach_interface` brings up: the interface; in TUN mode the kernel
+/// routes and the fronting beside it, and in proxy mode the ports.
+type Attached = (Interface, Option<RouteSet>, Option<Fronting>, PortsHere);
+
+/// What this machine does with the ports its configuration names.
+#[derive(Debug)]
+enum PortsHere {
+    /// Proxy mode listens on each, through its stack.
+    Listening(Listeners),
+    /// TUN mode has no use for them; whether that has been said.
+    Ignored { said: bool },
 }
 
 /// The control session and certificate renewal, stopped when the node is
@@ -294,7 +355,7 @@ impl OverlayNode {
             info!("no configuration yet, so no gateway to ping; tunnel not verified");
         }
 
-        let (interface, mut routes, fronting) = match (attached, saved_address) {
+        let (interface, mut routes, fronting, ports) = match (attached, saved_address) {
             (Some(attached), Some(previous)) if previous != address => {
                 drop(attached);
                 return Err(NodeError::AddressChanged {
@@ -305,9 +366,11 @@ impl OverlayNode {
             (Some(attached), _) => attached,
             (None, _) => attach_interface(&config, address).await?,
         };
-        routes
-            .apply_advertised(&kernel_prefixes(&advertised), network)
-            .await?;
+        if let Some(routes) = &mut routes {
+            routes
+                .apply_advertised(&kernel_prefixes(&advertised), network)
+                .await?;
+        }
         let mut node = Self {
             config,
             address,
@@ -318,6 +381,7 @@ impl OverlayNode {
             local_policy: LocalPolicy::new(address, policy_configuration),
             configuration,
             fronting,
+            ports,
             offered: Vec::new(),
             status,
             moving: None,
@@ -326,7 +390,7 @@ impl OverlayNode {
             _background: background,
         };
         node.report_connected();
-        node.front_what_is_behind().await?;
+        node.follow_configuration().await?;
         Ok(node)
     }
 
@@ -459,7 +523,7 @@ impl OverlayNode {
                 },
                 true = self.relays.changed() => {
                     self.local_policy.follow_configuration();
-                    if let Err(error) = self.front_what_is_behind().await {
+                    if let Err(error) = self.follow_configuration().await {
                         return Stop::TunnelLost(error);
                     }
                     self.report_connected();
@@ -528,6 +592,32 @@ impl OverlayNode {
         true
     }
 
+    /// Puts in place what the configuration in force says about this
+    /// machine: its ports, and the ranges behind it. An error is the tunnel
+    /// failing.
+    async fn follow_configuration(&mut self) -> Result<(), TransportError> {
+        self.follow_ports().await;
+        self.front_what_is_behind().await
+    }
+
+    /// Listens on the ports the configuration names, in proxy mode.
+    async fn follow_ports(&mut self) {
+        let ports: Vec<Port> = self
+            .configuration
+            .borrow()
+            .as_ref()
+            .map(|configuration| configuration.ports().to_vec())
+            .unwrap_or_default();
+        match &mut self.ports {
+            PortsHere::Listening(listeners) => listeners.follow(&ports).await,
+            PortsHere::Ignored { said } if !*said && !ports.is_empty() => {
+                warn!(?ports, "ports are ignored in TUN mode");
+                *said = true;
+            }
+            PortsHere::Ignored { .. } => {}
+        }
+    }
+
     /// Sets this machine up to pass traffic on to the ranges its
     /// configuration says are behind it, and offers the relay those it can
     /// deliver to: only once it can, so the relay never routes traffic here
@@ -543,15 +633,19 @@ impl OverlayNode {
         let Some((network, callers_elsewhere, ranges)) = wanted else {
             return Ok(());
         };
-        let deliverable = match self
-            .fronting
-            .apply(network, &callers_elsewhere, &ranges)
-            .await
-        {
+        let Some(fronting) = &mut self.fronting else {
+            // Called once for each configuration change, so the line is not
+            // repeated while nothing changes.
+            if let Some(refusal) = behind_in_proxy_mode(&ranges) {
+                warn!(?ranges, "{refusal}");
+            }
+            return Ok(());
+        };
+        let deliverable = match fronting.apply(network, &callers_elsewhere, &ranges).await {
             Ok(deliverable) => deliverable,
             Err(error) => {
                 warn!(%error, ?ranges, "cannot pass traffic on to the ranges behind this machine; not offering them to the relay");
-                self.fronting.tear_down().await;
+                fronting.tear_down().await;
                 Vec::new()
             }
         };
@@ -591,15 +685,18 @@ impl OverlayNode {
             }
             TunnelEvent::RoutesAdvertised(routes) => {
                 info!(?routes, "relay advertised the addresses it carries");
-                // A routing table this node could not update is not a reason
-                // to tear the tunnel down: the routes already installed keep
-                // working, and the next advertisement gets another go.
-                let applied = self
-                    .routes
-                    .apply_advertised(&kernel_prefixes(&routes), self.relays.network())
-                    .await;
-                if let Err(error) = applied {
-                    warn!(%error, "could not apply advertised routes");
+                let network = self.relays.network();
+                if let Some(installed) = &mut self.routes {
+                    // A routing table this node could not update is not a
+                    // reason to tear the tunnel down: the routes already
+                    // installed keep working, and the next advertisement
+                    // gets another go.
+                    let applied = installed
+                        .apply_advertised(&kernel_prefixes(&routes), network)
+                        .await;
+                    if let Err(error) = applied {
+                        warn!(%error, "could not apply advertised routes");
+                    }
                 }
                 None
             }
@@ -718,7 +815,7 @@ impl OverlayNode {
             debug!(%error, "tunnel did not close cleanly");
         }
         // Dropping `self.interface` closes the descriptor but leaves chord0,
-        // which is persistent; dropping the background tasks stops the
+        // which is persistent (in proxy mode it drops the stack); dropping the background tasks stops the
         // control session and renewal.
     }
 
@@ -787,17 +884,22 @@ fn keep_identity_copied(
 /// its identity, and says what is left to do. The container is the one thing
 /// it cannot remove from inside.
 async fn remove_from_machine(config: &ResolvedAgentConfig) {
-    let uninstall = UninstallConfig {
-        identity_dir: config.identity_dir.clone(),
-        interface_name: config.interface_name.clone(),
-    };
-    match remove_everything(&uninstall).await {
-        Ok(report) => {
-            for line in report {
-                info!("{line}");
+    if config.mode == ConnectorMode::Proxy {
+        // Removing would ask the kernel, which proxy mode may not.
+        info!("proxy mode set nothing up on this machine");
+    } else {
+        let uninstall = UninstallConfig {
+            identity_dir: config.identity_dir.clone(),
+            interface_name: config.interface_name.clone(),
+        };
+        match remove_everything(&uninstall).await {
+            Ok(report) => {
+                for line in report {
+                    info!("{line}");
+                }
             }
+            Err(error) => warn!(%error, "could not remove everything this connector set up"),
         }
-        Err(error) => warn!(%error, "could not remove everything this connector set up"),
     }
     if let Err(error) = IdentityStore::new(&config.identity_dir).remove() {
         warn!(%error, "could not delete this connector's identity");
@@ -1090,11 +1192,45 @@ async fn ping_gateway(
     }
 }
 
+/// Brings up the interface for this connector's mode with `address`. Proxy
+/// mode touches nothing in the kernel, so it has no routes and no fronting.
+async fn attach_interface(
+    config: &ResolvedAgentConfig,
+    address: OverlayAddress,
+) -> Result<Attached, TransportError> {
+    match config.mode {
+        ConnectorMode::Proxy => {
+            let stack = SharedStack::new(UserSpaceInterface::new(address)?);
+            info!("running in proxy mode: no network device, no privileges needed");
+            let ports = PortsHere::Listening(Listeners::new(stack.clone()));
+            Ok((Interface::UserSpace(stack), None, None, ports))
+        }
+        ConnectorMode::Tun => {
+            let (interface, routes, fronting) = attach_tun_interface(config, address).await?;
+            let ports = PortsHere::Ignored { said: false };
+            Ok((
+                Interface::Tun(interface),
+                Some(routes),
+                Some(fronting),
+                ports,
+            ))
+        }
+    }
+}
+
+/// Why a range behind a proxy-mode connector is not offered to the relay,
+/// when there is one.
+fn behind_in_proxy_mode(ranges: &[Ipv4Net]) -> Option<&'static str> {
+    (!ranges.is_empty()).then_some(
+        "proxy mode cannot pass traffic on to a range behind this connector; nothing is offered to the relay",
+    )
+}
+
 /// Creates `chord0` with `address`, or takes back the one an earlier run
 /// left, along with the routes already in it. The routes the relay
 /// advertises are applied by the caller, once a tunnel is up.
 #[cfg(target_os = "linux")]
-async fn attach_interface(
+async fn attach_tun_interface(
     config: &ResolvedAgentConfig,
     address: OverlayAddress,
 ) -> Result<(TunInterface, RouteSet, Fronting), TransportError> {
@@ -1112,7 +1248,7 @@ async fn attach_interface(
 }
 
 #[cfg(not(target_os = "linux"))]
-async fn attach_interface(
+async fn attach_tun_interface(
     config: &ResolvedAgentConfig,
     address: OverlayAddress,
 ) -> Result<(TunInterface, RouteSet, Fronting), TransportError> {
@@ -1123,4 +1259,16 @@ async fn attach_interface(
     );
     let routes = RouteSet::new(interface.name().to_owned(), 0);
     Ok((interface, routes, fronting))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_range_behind_a_proxy_mode_connector_is_reported_and_none_is_not() {
+        let range: Ipv4Net = "10.0.5.0/24".parse().unwrap();
+        assert!(behind_in_proxy_mode(&[range]).is_some());
+        assert_eq!(behind_in_proxy_mode(&[]), None);
+    }
 }

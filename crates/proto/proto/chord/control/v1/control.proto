@@ -173,6 +173,18 @@ message DesiredState {
   // before policies existed has none, which means what an empty one means:
   // it may reach nothing.
   ConnectorPolicy policy = 6;
+  // Schema 5: local ports a connector in proxy mode listens on, each one
+  // standing for a host and port it may reach. Empty in every older schema.
+  repeated Port ports = 7;
+}
+
+// A local port, or a range of them, that stands for a host and port. A range
+// stands for the same ports on one host, and then port is the range's first.
+message Port {
+  PortRange local = 1;
+  // An IPv4 address, such as 10.0.5.20.
+  string address = 2;
+  uint32 port = 3;
 }
 
 message OverlayNetwork {
