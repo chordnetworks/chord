@@ -1,14 +1,15 @@
 #!/bin/sh
 # Installs chord, the one Chord program, in /usr/local/bin:
 #
-#   curl -fsSL <downloads>/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/chordnetworks/chord/main/install.sh | sh
 #
 # It is short so you can read it before you run it. It works out this
 # machine's processor, downloads chord and the release's checksum file as
 # you, checks one against the other, and only then asks for sudo, to move
 # chord into place in one rename. A failure anywhere leaves the chord you
 # had, if any, as it was. CHORD_VERSION=0.1.0 before sh installs that
-# release instead of the latest.
+# release instead of the latest. The releases are at
+# https://github.com/chordnetworks/chord/releases.
 
 set -eu
 
@@ -20,12 +21,7 @@ refuse() {
 	exit 1
 }
 
-downloads=${CHORD_DOWNLOADS:-@DOWNLOADS@}
-# Written in two halves, so the release's replacement of the placeholder
-# above leaves this check as it is.
-if [ "$downloads" = "@""DOWNLOADS@" ]; then
-	refuse "this copy was not published by a release; set CHORD_DOWNLOADS"
-fi
+downloads=${CHORD_DOWNLOADS:-https://github.com/chordnetworks/chord/releases/download}
 
 os=$(uname -s)
 [ "$os" = Linux ] || refuse "Chord runs only on Linux; this is $os. Nothing was changed."
@@ -51,26 +47,26 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 trap 'exit 1' INT TERM
 
+# GitHub serves a numbered release from releases/download/v<number>/, and
+# the latest from releases/latest/download/.
 if [ -n "${CHORD_VERSION:-}" ]; then
-	version=$CHORD_VERSION
+	release="version $CHORD_VERSION"
+	files=$downloads/v$CHORD_VERSION
 else
-	fetch "$downloads/latest" "$work/latest" ||
-		refuse "cannot find the latest release at $downloads/latest. Nothing was changed."
-	version=$(tr -d ' \r\n' <"$work/latest")
+	release="the latest release"
+	files=${downloads%/download}/latest/download
 fi
-[ -n "$version" ] || refuse "$downloads/latest names no release. Nothing was changed."
-say "this is $machine, so chord for $processor, version $version"
+say "this is $machine, so chord for $processor, $release"
 
-program="linux_$processor/chord"
-mkdir "$work/linux_$processor"
-fetch "$downloads/$version/$program" "$work/$program" ||
-	refuse "cannot download chord $version for $processor from $downloads. Nothing was changed."
-fetch "$downloads/$version/SHA256SUMS" "$work/SHA256SUMS" ||
-	refuse "cannot download the checksums for chord $version. Nothing was changed."
+program=chord_linux_$processor
+fetch "$files/$program" "$work/$program" ||
+	refuse "cannot download $files/$program. Nothing was changed."
+fetch "$files/SHA256SUMS" "$work/SHA256SUMS" ||
+	refuse "cannot download $files/SHA256SUMS. Nothing was changed."
 
 # The checksum file covers both processors; only this one's was downloaded.
 grep " $program\$" "$work/SHA256SUMS" >"$work/this" ||
-	refuse "the checksums for chord $version name no $program. Nothing was changed."
+	refuse "$files/SHA256SUMS names no $program. Nothing was changed."
 (cd "$work" && sha256sum -c this >/dev/null 2>&1) ||
 	refuse "the download does not match its checksum, so it was not installed. Nothing was changed."
 say "checksum matched"
@@ -101,7 +97,7 @@ if ! {
 	refuse "could not put chord in $target; the chord there, if any, is as it was."
 fi
 
-new=$("$target/chord" version 2>/dev/null || echo "chord $version")
+new=$("$target/chord" version 2>/dev/null || echo "chord, $release,")
 if [ -n "$old" ]; then
 	say "replaced $old with $new"
 fi

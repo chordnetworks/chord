@@ -28,15 +28,15 @@ what may reach what. Everything runs in containers on one machine with
 Docker, Linux or macOS alike, and needs no build: it runs Chord's released
 image.
 
-**1. Get `chord`.** Set where the downloads and the image are. Until
-Chord's first public release, `scripts/release/public.sh` prints both
-lines. The image holds the same released program as the download, and its
+**1. Get `chord`.** Set where the image is. (Until the image is published
+at `ghcr.io/chordnetworks/chord`, it is only in the local registry of the
+machine that made the release.) The image holds the same program as the
+[downloads](https://github.com/chordnetworks/chord/releases), and its
 entrypoint is `chord`. `c` runs it once in a throwaway container with
 `quickstart/chord` as `/var/lib/chord`, the folder Chord keeps its
 certificates and permissions in.
 
 ```bash
-DOWNLOADS=http://localhost:8090
 IMAGE=localhost:5050/chord:0.1.0
 docker pull "$IMAGE"
 mkdir -p quickstart/chord && cd quickstart
@@ -215,7 +215,7 @@ On real machines the commands are the same without the containers. On each
 machine, first get `chord`:
 
 ```bash
-curl -fsSL "$DOWNLOADS/install.sh" | sh
+curl -fsSL https://raw.githubusercontent.com/chordnetworks/chord/main/install.sh | sh
 chord version
 ```
 
@@ -279,11 +279,10 @@ by trading a one-time token for it. Its private key is made on the machine
 and never leaves it, and the cloud renews its certificate before it
 expires.
 
-On the Linux machine that is to join, get `chord` and join. (`DOWNLOADS` is
-as in step 1 above.)
+On the Linux machine that is to join, get `chord` and join:
 
 ```bash
-curl -fsSL "$DOWNLOADS/install.sh" | sh
+curl -fsSL https://raw.githubusercontent.com/chordnetworks/chord/main/install.sh | sh
 # The Console shows this command, with the token, when you create a connector.
 sudo chord connector join chord_join_…
 ```
