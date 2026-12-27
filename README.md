@@ -51,7 +51,7 @@ cannot know: the name or address your connectors will dial. Here that is
 ```bash
 c server init --address relay
 #  /var/lib/chord is ready to host Chord:
-#    a certificate authority, so this machine can sign (lasts a year)
+#    a certificate authority, so this machine can sign (lasts ten years)
 #    a certificate for the relay at relay
 #    addresses for connectors from 100.96.0.0/24
 #    permissions.toml, naming no connectors yet, signed into permissions.signed (lasts a year)
@@ -231,6 +231,45 @@ one reach another with `sudo chord server allow <from> <to> --tcp <port>`,
 copy `/var/lib/chord/permissions.signed` to
 `/var/lib/chord/identity/permissions.signed` on each of the two machines,
 and restart as it says.
+
+**When something is about to expire.** Everything but the authority lasts
+a year: the relay's certificate, each connector's, and the signed file
+(signed again by every `add`, `allow` and `port`). The authority lasts ten
+years. `chord status` lists each one and the day it ends, and anything
+inside 30 days ends with the command to run. The relay and each connector
+(started from the signed file) also say so in their logs, once a day, from
+30 days out.
+
+```bash
+c status
+#  the authority expires 27 November 2036 (3649 days)
+#  the relay's certificate expires 30 December 2026 (30 days), run `chord server renew`
+#  web-1's certificate expires 30 November 2027 (364 days)
+#  db-1's certificate expires 30 November 2027 (364 days)
+#  the signed file expires 30 November 2027 (364 days)
+c server renew
+#  Expiring within 30 days, or not known:
+#    the relay's certificate expires 30 December 2026 (30 days)
+#
+#  the relay has a new certificate; stop `chord server run` and start it again
+#
+#  Not changed:
+#    the authority expires 27 November 2036 (3649 days)
+#    web-1's certificate expires 30 November 2027 (364 days)
+#    db-1's certificate expires 30 November 2027 (364 days)
+#    the signed file expires 30 November 2027 (364 days)
+```
+
+`renew` extends each thing inside the window by a year and says nothing
+was changed when none is. A new relay certificate is picked up by
+restarting the relay (`docker restart relay` here); connectors reconnect by
+themselves. A new signed file needs no restart of the relay, which reads
+it as it changes. A connector added with `--ssh` gets its new certificate
+and file put in place and is restarted. For one added by hand, `renew`
+writes a new `connectors/<name>.join`: copy it to the machine, stop the
+connector, run `sudo chord connector join <name>.join` (which starts it
+again), then delete the file on both machines. On a machine, `chord status`
+shows that connector's own certificate and signed file.
 
 ## Quickstart: hosted
 

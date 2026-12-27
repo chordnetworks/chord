@@ -18,7 +18,7 @@ use chord_common::TransportError;
 use futures::StreamExt;
 use tokio::net::UdpSocket;
 use tokio::sync::watch;
-use tokio::task::JoinSet;
+use tokio::task::{JoinHandle, JoinSet};
 use tokio_quiche::http3::settings::Http3Settings;
 use tokio_quiche::metrics::DefaultMetrics;
 use tokio_quiche::settings::{CertificateKind, Hooks, QuicSettings, TlsCertificatePaths};
@@ -31,6 +31,7 @@ use crate::config::LoadedRelayConfig;
 use crate::connection::ConnectionHandler;
 use crate::control;
 use crate::documents::HeldDocuments;
+use crate::expiry_warnings;
 use crate::identity::{self, RequireConnectorCertificates};
 use crate::overlay::Overlay;
 use crate::reached::ReachedLedger;
@@ -207,13 +208,8 @@ impl RelayServer {
                 Arc::clone(&self.reached),
             ))
         });
-        let following = self.config.signed_file.clone().map(|settings| {
-            tokio::spawn(signed_file::follow(
-                settings,
-                Arc::clone(&self.documents),
-                self.signed_file_seen,
-            ))
-        });
+        let signed_file_tasks =
+            signed_file_tasks(&self.config, &self.documents, self.signed_file_seen);
 
         // Packets other relays forward to us arrive on their own socket, not
         // on any agent's connection, so they need a task of their own. It is
@@ -268,7 +264,7 @@ impl RelayServer {
         for task in cluster_tasks
             .into_iter()
             .chain(control_session)
-            .chain(following)
+            .chain(signed_file_tasks)
         {
             task.abort();
         }
@@ -376,6 +372,30 @@ async fn end_sessions_for_lost_addresses(cluster: Arc<Cluster>, overlay: Arc<Ove
     while let Some(address) = cluster.next_lost_address().await {
         overlay.evict_address(address).await;
     }
+}
+
+/// What runs beside the connections when the relay is told by a signed file:
+/// following it, and warning before anything expires. `seen` is the file's
+/// modification time when it was read at start.
+fn signed_file_tasks(
+    config: &LoadedRelayConfig,
+    documents: &Arc<HeldDocuments>,
+    seen: Option<SystemTime>,
+) -> Vec<JoinHandle<()>> {
+    let Some(settings) = &config.signed_file else {
+        return Vec::new();
+    };
+    vec![
+        tokio::spawn(signed_file::follow(
+            settings.clone(),
+            Arc::clone(documents),
+            seen,
+        )),
+        tokio::spawn(expiry_warnings::warn_daily(
+            config.cert_path.clone().into(),
+            settings.clone(),
+        )),
+    ]
 }
 
 fn connection_params<'a>(

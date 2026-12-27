@@ -8,8 +8,10 @@
 
 use std::fmt::Write;
 use std::path::Path;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use boring::asn1::Asn1Time;
+use chord_common::identity::identity_files;
+use chord_identity::Expiry;
 
 use crate::desired_state::ConfigurationKeeper;
 use crate::identity::IdentityStore;
@@ -35,11 +37,22 @@ pub fn describe(identity_dir: &Path) -> Result<String, String> {
 
     let mut description = String::new();
     let _ = writeln!(description, "connector {}", certificate.connector);
-    let _ = writeln!(
-        description,
-        "certificate expires {}",
-        expiry(certificate.expires_unix_seconds)
-    );
+    let now = SystemTime::now();
+    let expires = u64::try_from(certificate.expires_unix_seconds).unwrap_or(0);
+    let expiry = Expiry {
+        at: UNIX_EPOCH + Duration::from_secs(expires),
+    };
+    // A connector on Chord's cloud renews its own certificate, so nobody is
+    // told to.
+    let signed_file_mode = identity_dir
+        .join(identity_files::SIGNED_PERMISSIONS)
+        .is_file();
+    let renew = if signed_file_mode && expiry.is_near(now) {
+        ", run `chord server renew`"
+    } else {
+        ""
+    };
+    let _ = writeln!(description, "certificate {}{renew}", expiry.in_words(now));
     match keeper.watch().borrow().as_ref() {
         Some(configuration) => {
             let _ = writeln!(
@@ -57,15 +70,6 @@ pub fn describe(identity_dir: &Path) -> Result<String, String> {
         }
     }
     Ok(description)
-}
-
-/// The expiry as a date a person reads, or the raw second if it cannot be
-/// written as one.
-fn expiry(unix_seconds: i64) -> String {
-    match Asn1Time::from_unix(unix_seconds) {
-        Ok(time) => time.to_string(),
-        Err(_) => format!("at Unix second {unix_seconds}"),
-    }
 }
 
 #[cfg(test)]
@@ -174,6 +178,25 @@ mod tests {
         );
         assert!(
             description.contains("relay https://relay-1:4433"),
+            "{description}"
+        );
+    }
+
+    /// Only a connector that runs from a signed file is told to renew: on
+    /// Chord's cloud it renews itself.
+    #[test]
+    fn a_certificate_about_to_expire_says_to_renew_in_signed_file_mode() {
+        let (pki, identity_dir) = enrolled("near");
+        let connector = ConnectorId::parse(A).unwrap();
+        pki.issue_identity_lasting(&identity_dir, connector, Duration::from_secs(60 * 60))
+            .unwrap();
+        let description = describe(&identity_dir).unwrap();
+        assert!(description.contains("(0 days)\n"), "{description}");
+
+        std::fs::write(identity_dir.join(identity_files::SIGNED_PERMISSIONS), "").unwrap();
+        let description = describe(&identity_dir).unwrap();
+        assert!(
+            description.contains("(0 days), run `chord server renew`\n"),
             "{description}"
         );
     }

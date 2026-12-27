@@ -33,17 +33,17 @@
 //! whoever keeps documents can sign them again before then.
 
 use std::collections::HashMap;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use boring::asn1::Asn1Time;
 use boring::bn::BigNum;
 use boring::ec::EcKey;
 use boring::ecdsa::EcdsaSig;
 use boring::pkey::{PKey, Private, Public};
 use boring::sha::sha256;
-use boring::x509::{X509, X509Ref};
+use boring::x509::X509;
 use chord_common::ConnectorId;
 use chord_identity::SigningCertificate;
+use chord_identity::expiry::Expiry;
 use chord_identity::signer_trust::{ConfigurationSignerTrust, SignerRefusal};
 use coset::cbor::Value;
 use coset::{Algorithm, CborSerializable, CoseSign1, CoseSign1Builder, Header, Label, iana};
@@ -240,9 +240,10 @@ impl DocumentSigner {
             .first()
             .ok_or_else(|| SigningError::BadKeyMaterial("no signing certificate".to_owned()))?;
         let key_id = key_id_of(leaf);
-        let expires = X509::from_der(leaf)
-            .and_then(|certificate| not_after(&certificate))
-            .map_err(bad)?;
+        let certificate = X509::from_der(leaf).map_err(bad)?;
+        let expires = Expiry::of_certificate(&certificate)
+            .map_err(|error| SigningError::BadKeyMaterial(error.to_string()))?
+            .at;
         Ok(Self {
             key,
             chain_der,
@@ -449,6 +450,23 @@ impl DocumentVerifier {
     }
 }
 
+/// When the certificate that signed `document` ends, and with it the
+/// document. Nothing is checked, so this says only what the document claims:
+/// it is for reporting on a document, never for accepting one.
+pub fn signer_expiry(document: &[u8]) -> Result<Expiry, DocumentError> {
+    if document.len() > MAX_DOCUMENT_BYTES {
+        return Err(DocumentError::TooLarge(document.len()));
+    }
+    let document = CoseSign1::from_slice(document)
+        .map_err(|error| DocumentError::Malformed(error.to_string()))?;
+    let chain = x5chain(&document.unprotected)?;
+    let leaf = chain.first().ok_or(SignerRefusal::NoCertificate)?;
+    let certificate =
+        X509::from_der(leaf).map_err(|error| DocumentError::Malformed(error.to_string()))?;
+    Expiry::of_certificate(&certificate)
+        .map_err(|error| DocumentError::Malformed(error.to_string()))
+}
+
 fn es256_verify(key: &EcKey<Public>, signature: &[u8], data: &[u8]) -> Result<(), DocumentError> {
     if signature.len() != 2 * P256_SCALAR_LEN {
         return Err(DocumentError::BadSignature);
@@ -518,13 +536,6 @@ fn header<'a>(headers: &'a Header, label: &str) -> Result<&'a Value, DocumentErr
 /// A signer's key id: the SHA-256 of its certificate.
 fn key_id_of(certificate_der: &[u8]) -> Vec<u8> {
     sha256(certificate_der).to_vec()
-}
-
-/// When `certificate` stops being valid.
-fn not_after(certificate: &X509Ref) -> Result<SystemTime, boring::error::ErrorStack> {
-    let since_epoch = Asn1Time::from_unix(0)?.diff(certificate.not_after())?;
-    let seconds = i64::from(since_epoch.days) * 24 * 60 * 60 + i64::from(since_epoch.secs);
-    Ok(UNIX_EPOCH + Duration::from_secs(u64::try_from(seconds).unwrap_or(0)))
 }
 
 fn unix_now() -> i64 {

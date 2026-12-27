@@ -6,6 +6,7 @@
 //! chord relay run
 //! chord ca init | issue connector | issue relay | sign
 //! chord server init | run | add <name> [--ssh <destination>] | allow | port
+//! chord server renew
 //! chord status
 //! chord version
 //! ```
@@ -20,12 +21,14 @@
 
 mod server;
 mod ssh;
+mod status;
 
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use anyhow::Result;
+use chord_connector::config::DEFAULT_IDENTITY_DIR;
 use chord_connector::control::AGENT_VERSION;
 use clap::Parser;
 
@@ -57,11 +60,14 @@ enum Chord {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<OsString>,
     },
-    /// Say what this machine's connector is, from its identity directory
-    /// alone; nothing is dialled.
+    /// Say what this machine hosts and which connector it is, and when each
+    /// thing that can expire does, from its folders alone; nothing is dialled.
     Status {
-        /// The connector's `--identity-dir`.
-        #[arg(long, env = "CHORD_IDENTITY_DIR")]
+        /// The folder `chord server init` set up, if this machine hosts Chord.
+        #[arg(long, env = "CHORD_DIR", default_value = server::DEFAULT_DIR)]
+        dir: PathBuf,
+        /// The connector's `--identity-dir`, if this machine runs one.
+        #[arg(long, env = "CHORD_IDENTITY_DIR", default_value = DEFAULT_IDENTITY_DIR)]
         identity_dir: PathBuf,
     },
     /// Print this program's version and build.
@@ -74,13 +80,13 @@ fn main() -> ExitCode {
             println!("chord {AGENT_VERSION}");
             ExitCode::SUCCESS
         }
-        Chord::Status { identity_dir } => match chord_connector::status::describe(&identity_dir) {
+        Chord::Status { dir, identity_dir } => match status::describe(&dir, &identity_dir) {
             Ok(description) => {
                 print!("{description}");
                 ExitCode::SUCCESS
             }
             Err(reason) => {
-                eprintln!("chord status: {reason}");
+                eprintln!("chord status: {reason:#}");
                 ExitCode::FAILURE
             }
         },

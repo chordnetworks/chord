@@ -15,6 +15,7 @@ pub mod config;
 pub mod control;
 pub mod desired_state;
 pub mod enroll;
+pub mod expiry;
 mod files;
 pub mod fronting;
 pub mod https;

@@ -44,8 +44,12 @@ use thiserror::Error;
 use crate::pki_files;
 use chord_identity::issuance::{AuthorityError, common_name, random_serial, set_validity};
 
-/// Development CAs and servers live a year; nobody wants to regenerate them
-/// mid-week.
+/// How long an authority lasts: the root, and the CAs beneath it. Replacing
+/// one means a new file on every machine, so it is kept far off.
+pub const AUTHORITY_LIFETIME: Duration = Duration::from_secs(10 * 365 * 24 * 60 * 60);
+
+/// Servers, relays, connectors and signers live a year; nobody wants to
+/// regenerate them mid-week.
 pub const DEV_CA_LIFETIME: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 
 #[derive(Debug, Error)]
@@ -542,7 +546,7 @@ fn ca_params(name: &str, constraints: BasicConstraints) -> Result<CertificatePar
     params.is_ca = IsCa::Ca(constraints);
     params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
     params.serial_number = Some(random_serial()?);
-    set_validity(&mut params, DEV_CA_LIFETIME)?;
+    set_validity(&mut params, AUTHORITY_LIFETIME)?;
     Ok(params)
 }
 
@@ -791,6 +795,30 @@ mod tests {
             fs::read_to_string(pki.path(pki_files::ROOT_CERT)).unwrap()
         );
         assert!(!format!("{identity:?}").contains("PRIVATE KEY"));
+    }
+
+    /// Every CA outlasts what it issues by years, so a certificate renewed
+    /// each year does not meet the end of the one that signed it.
+    #[test]
+    fn the_authority_lasts_ten_years_and_a_relay_certificate_one() {
+        let pki = scratch_pki("lifetimes");
+        let relay = pki
+            .issue_relay_certificate(&lab_1(), &[], &[LAB_RELAY.into()])
+            .unwrap();
+        let days_left = |path: &Path| {
+            chord_identity::expiry::of_certificate_pem(&fs::read(path).unwrap())
+                .unwrap()
+                .days_left(std::time::SystemTime::now())
+        };
+        for ca in [
+            pki_files::ROOT_CERT,
+            pki_files::CONNECTOR_CA_CERT,
+            pki_files::RELAY_CA_CERT,
+            pki_files::CONFIG_SIGNING_CA_CERT,
+        ] {
+            assert!(days_left(&pki.path(ca)) > 9 * 365, "{ca}");
+        }
+        assert!(days_left(&relay.certificate) < 2 * 365);
     }
 
     /// A PKI made before relays had a CA is given one by the first relay

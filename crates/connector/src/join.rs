@@ -24,6 +24,7 @@
 
 use std::fmt::Write as _;
 use std::path::Path;
+use std::time::{Duration, UNIX_EPOCH};
 
 use boring::pkey::PKey;
 use boring::stack::Stack;
@@ -31,6 +32,7 @@ use boring::x509::store::X509StoreBuilder;
 use boring::x509::{X509, X509StoreContext};
 use chord_common::ConnectorId;
 use chord_common::identity::identity_files;
+use chord_identity::expiry::of_certificate_pem;
 use chord_identity::verification::identity_in_own_certificate;
 use thiserror::Error;
 
@@ -74,6 +76,9 @@ pub enum JoinError {
 
     #[error("this machine has already joined as {name}, so nothing was changed")]
     AlreadyJoined { name: String },
+
+    #[error("the file holds an older certificate than this machine has, so nothing was changed")]
+    Older,
 
     #[error(transparent)]
     Write(#[from] WriteError),
@@ -243,20 +248,23 @@ impl Joining {
     }
 
     /// Checks the file, then writes the connector's identity and the signed
-    /// file into `identity_dir`, refusing, with nothing changed, a directory
-    /// that already holds a connector.
+    /// file into `identity_dir`. A directory that already holds this connector
+    /// has both replaced, and keeps its name and its mode. One that holds
+    /// another connector, or this one's certificate with at least as long
+    /// left, is refused, with nothing changed.
     ///
     /// The certificate is written last, by [`IdentityStore::save`], so a
-    /// join that is interrupted leaves a directory that does not count as
-    /// joined, and can be joined again.
+    /// first join that is interrupted leaves a directory that does not count
+    /// as joined. A replacement that is interrupted may leave the new key
+    /// beside the old certificate. Joining again with the same file completes
+    /// either.
     pub fn write_into(&self, identity_dir: &Path) -> Result<ConnectorId, JoinError> {
         let store = IdentityStore::new(identity_dir);
-        if store.is_enrolled() {
-            return Err(JoinError::AlreadyJoined {
-                name: joined_name(&store),
-            });
-        }
         let connector = self.check()?;
+        let replacing = store.is_enrolled();
+        if replacing {
+            self.check_replaces(&store, connector)?;
+        }
 
         create_private_dir(identity_dir)?;
         write_atomically(
@@ -264,17 +272,48 @@ impl Joining {
             &self.signed,
             Secrecy::Public,
         )?;
-        write_atomically(
-            &identity_dir.join(identity_files::NAME),
-            format!("{}\n", self.name).as_bytes(),
-            Secrecy::Public,
-        )?;
+        if !replacing {
+            write_atomically(
+                &identity_dir.join(identity_files::NAME),
+                format!("{}\n", self.name).as_bytes(),
+                Secrecy::Public,
+            )?;
+        }
         store.save(
             &self.private_key_pem,
             &self.certificate_pem,
             &self.trust_bundle_pem,
         )?;
         Ok(connector)
+    }
+
+    /// Checks that the file may replace what `store` holds: it is for the
+    /// same connector, and its certificate ends later. An old file joined
+    /// from again would put back an old certificate, and an old signed file
+    /// that `run` then refuses to start from.
+    fn check_replaces(
+        &self,
+        store: &IdentityStore,
+        connector: ConnectorId,
+    ) -> Result<(), JoinError> {
+        // A certificate that cannot be read names no connector, so it is
+        // never taken for this one.
+        let held = match store.certificate() {
+            Ok(held) if held.connector == connector => held,
+            _ => {
+                return Err(JoinError::AlreadyJoined {
+                    name: joined_name(store),
+                });
+            }
+        };
+        let held_until =
+            UNIX_EPOCH + Duration::from_secs(u64::try_from(held.expires_unix_seconds).unwrap_or(0));
+        let offered = of_certificate_pem(self.certificate_pem.as_bytes())
+            .map_err(|error| JoinError::Untrusted(error.to_string()))?;
+        if offered.at <= held_until {
+            return Err(JoinError::Older);
+        }
+        Ok(())
     }
 }
 
@@ -393,7 +432,6 @@ fn shortened(line: &str) -> String {
 mod tests {
     use std::net::Ipv4Addr;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::Duration;
 
     use chord_ca::{DevPki, DevPkiOptions};
     use chord_common::TrustDomain;
@@ -401,6 +439,8 @@ mod tests {
     use super::*;
 
     const A: &str = "00000000-0000-4000-8000-00000000000a";
+    const B: &str = "00000000-0000-4000-8000-00000000000b";
+    const AN_HOUR: Duration = Duration::from_secs(60 * 60);
 
     fn scratch(name: &str) -> std::path::PathBuf {
         static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -426,8 +466,12 @@ mod tests {
     }
 
     fn joining(pki: &DevPki, name: &str) -> Joining {
+        joining_as(pki, name, A, AN_HOUR)
+    }
+
+    fn joining_as(pki: &DevPki, name: &str, connector: &str, lifetime: Duration) -> Joining {
         let identity = pki
-            .identity_lasting(ConnectorId::parse(A).unwrap(), Duration::from_secs(60 * 60))
+            .identity_lasting(ConnectorId::parse(connector).unwrap(), lifetime)
             .unwrap();
         Joining {
             name: name.to_owned(),
@@ -561,13 +605,98 @@ mod tests {
         joining(&pki, "web-1").write_into(&dir).unwrap();
         let before = files_in(&dir);
 
-        for again in [joining(&pki, "db-1"), joining(&pki, "web-1")] {
+        for again in [
+            joining_as(&pki, "db-1", B, AN_HOUR),
+            joining_as(&pki, "web-1", B, AN_HOUR),
+        ] {
             let error = again.write_into(&dir).unwrap_err().to_string();
             assert_eq!(
                 error,
                 "this machine has already joined as web-1, so nothing was changed"
             );
         }
+        assert_eq!(files_in(&dir), before);
+    }
+
+    #[test]
+    fn joining_again_as_the_same_connector_replaces_the_certificate() {
+        let pki = pki("replaces");
+        let dir = scratch("replaces-identity");
+        joining(&pki, "web-1").write_into(&dir).unwrap();
+        let mode = dir.join(identity_files::MODE);
+        std::fs::write(&mode, "proxy\n").unwrap();
+        let before = files_in(&dir);
+
+        let mut renewed = joining_as(&pki, "web-one", A, 2 * AN_HOUR);
+        renewed.signed = b"signed again".to_vec();
+        let connector = renewed.write_into(&dir).unwrap();
+
+        assert_eq!(connector, ConnectorId::parse(A).unwrap());
+        let read = |file: &str| std::fs::read(dir.join(file)).unwrap();
+        assert_eq!(
+            read(identity_files::PRIVATE_KEY),
+            renewed.private_key_pem.as_bytes()
+        );
+        assert_eq!(
+            read(identity_files::CERTIFICATE),
+            renewed.certificate_pem.as_bytes()
+        );
+        assert_eq!(read(identity_files::SIGNED_PERMISSIONS), renewed.signed);
+        assert_eq!(read(identity_files::NAME), b"web-1\n");
+        assert_eq!(std::fs::read(&mode).unwrap(), b"proxy\n");
+        assert_eq!(files_in(&dir).len(), before.len(), "no file came or went");
+    }
+
+    #[test]
+    fn a_replacement_ending_no_later_is_refused_and_changes_nothing() {
+        let pki = pki("older");
+        let dir = scratch("older-identity");
+        let first = joining(&pki, "web-1");
+        first.write_into(&dir).unwrap();
+        joining_as(&pki, "web-1", A, 2 * AN_HOUR)
+            .write_into(&dir)
+            .unwrap();
+        let current = files_in(&dir);
+
+        let same_end = Joining {
+            signed: b"signed again".to_vec(),
+            ..Joining::from_text(&joined_file(&dir, "web-1")).unwrap()
+        };
+        for again in [first, same_end] {
+            assert_eq!(
+                again.write_into(&dir).unwrap_err().to_string(),
+                "the file holds an older certificate than this machine has, so nothing was changed"
+            );
+        }
+        assert_eq!(files_in(&dir), current);
+    }
+
+    /// The file `dir` would have been joined from.
+    fn joined_file(dir: &Path, name: &str) -> String {
+        let read = |file: &str| std::fs::read_to_string(dir.join(file)).unwrap();
+        Joining {
+            name: name.to_owned(),
+            private_key_pem: read(identity_files::PRIVATE_KEY),
+            certificate_pem: read(identity_files::CERTIFICATE),
+            trust_bundle_pem: read(identity_files::TRUST_BUNDLE),
+            signed: std::fs::read(dir.join(identity_files::SIGNED_PERMISSIONS)).unwrap(),
+        }
+        .to_text()
+    }
+
+    #[test]
+    fn a_damaged_replacement_changes_nothing() {
+        let pki = pki("damaged-replacement");
+        let dir = scratch("damaged-replacement-identity");
+        joining(&pki, "web-1").write_into(&dir).unwrap();
+        let before = files_in(&dir);
+
+        let mut mixed = joining(&pki, "web-1");
+        mixed.private_key_pem = joining(&pki, "web-1").private_key_pem;
+        assert!(matches!(
+            mixed.write_into(&dir),
+            Err(JoinError::Untrusted(_))
+        ));
         assert_eq!(files_in(&dir), before);
     }
 

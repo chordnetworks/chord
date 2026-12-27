@@ -20,6 +20,8 @@
 //!   intermediate, and [`signer_trust`] decides whether a presented chain is
 //!   one of them.
 //!
+//! [`expiry`] says when a certificate ends, and whether that is close.
+//!
 //! [`anchors`] holds the roots all of that is trusted through, and [`client`]
 //! is a connector's side of a handshake — whom it trusts and which
 //! certificate it presents — for every transport it dials.
@@ -32,12 +34,14 @@
 
 pub mod anchors;
 pub mod client;
+pub mod expiry;
 pub mod issuance;
 pub mod signer_trust;
 pub mod signing;
 pub mod verification;
 
 pub use anchors::{AnchorError, TrustAnchors};
+pub use expiry::{Expiry, ExpiryError};
 pub use issuance::{
     AuthorityError, CertificateRecord, ConnectorAuthority, IssuedCertificate, SigningRequest,
 };

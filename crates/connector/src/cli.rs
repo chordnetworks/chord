@@ -22,7 +22,7 @@ use crate::config::{
 };
 use crate::identity::IdentityStore;
 use crate::join::{JoinError, Joining, joined_name};
-use crate::join_token::{JoinToken, JoinTokenError, keep_mode};
+use crate::join_token::{JoinToken, JoinTokenError, keep_mode, saved_mode};
 use crate::node::{OverlayNode, ensure_identity, restore_identity};
 
 #[derive(Debug, Parser)]
@@ -143,20 +143,32 @@ async fn join(args: JoinArgs, standard_input: impl Read) -> Result<()> {
 /// Checks the file, keeps what it holds in the identity directory, says so,
 /// and runs from there unless `--no-start` says not to. Nothing is written
 /// unless the whole file checks out and the directory holds no connector
-/// yet.
+/// yet, or holds this one with a certificate that ends sooner, which is then
+/// replaced.
 async fn join_from_file(from: &FileSource, joining: &Joining, args: JoinArgs) -> Result<()> {
+    let store = IdentityStore::new(&args.identity_dir);
+    let replacing = store.is_enrolled();
     joining.write_into(&args.identity_dir)?;
-    keep_mode(&args.identity_dir, args.mode)?;
 
-    let name = &joining.name;
     let dir = args.identity_dir.display();
-    let mode = in_mode(args.mode);
-    println!("{name} joined from a file{mode}: its private key came in the file.");
-    println!("{name} has joined, and is kept in {dir}.");
+    let (name, mode) = if replacing {
+        // `--mode` has a default, so it cannot say whether it was given; the
+        // mode the connector joined in is the one it keeps.
+        let name = joined_name(&store);
+        println!("replaced {name}'s certificate, and its signed file, in {dir}.");
+        (name, saved_mode(&args.identity_dir).unwrap_or_default())
+    } else {
+        keep_mode(&args.identity_dir, args.mode)?;
+        let name = joining.name.clone();
+        let mode = in_mode(args.mode);
+        println!("{name} joined from a file{mode}: its private key came in the file.");
+        println!("{name} has joined, and is kept in {dir}.");
+        (name, args.mode)
+    };
     if let FileSource::Path(file) = from {
         println!("Delete {file} now: it holds {name}'s private key.");
     }
-    say_how_to_start(name, &args.identity_dir, args.mode);
+    say_how_to_start(&name, &args.identity_dir, mode);
     if args.no_start {
         return Ok(());
     }
@@ -164,7 +176,7 @@ async fn join_from_file(from: &FileSource, joining: &Joining, args: JoinArgs) ->
     run_until_stopped(ResolvedAgentConfig::joined(
         args.identity_dir,
         args.interface,
-        args.mode,
+        mode,
         None,
     ))
     .await
@@ -280,6 +292,8 @@ async fn enroll(config: EnrollConfig) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use clap::CommandFactory;
 
     use super::*;
@@ -350,8 +364,10 @@ mod tests {
     /// The text `chord server add` would write for `name`, from a PKI of its
     /// own.
     fn join_file_for(name: &str) -> String {
-        use std::time::Duration;
+        join_file_lasting(name, Duration::from_secs(60 * 60))
+    }
 
+    fn join_file_lasting(name: &str, lifetime: Duration) -> String {
         use chord_ca::{DevPki, DevPkiOptions};
         use chord_common::{ConnectorId, TrustDomain};
 
@@ -367,7 +383,7 @@ mod tests {
         let identity = pki
             .identity_lasting(
                 ConnectorId::parse("00000000-0000-4000-8000-00000000000a").unwrap(),
-                Duration::from_secs(60 * 60),
+                lifetime,
             )
             .unwrap();
         Joining {
@@ -418,5 +434,24 @@ mod tests {
                 .unwrap(),
             b"SIGNED"
         );
+    }
+
+    /// `--mode` left out reads as TUN mode, which must not change how a
+    /// connector in proxy mode runs.
+    #[tokio::test]
+    async fn joining_again_keeps_the_mode() {
+        let dir = scratch("again");
+        for (hours, mode) in [(1, &["--mode", "proxy"][..]), (2, &[])] {
+            let file = join_file_lasting("web-1", Duration::from_secs(hours * 60 * 60));
+            let flags = ["chord connector", "join", "-", "--no-start"];
+            let dir = ["--identity-dir", dir.to_str().unwrap()];
+            let ConnectorCommand::Join(args) =
+                ConnectorCommand::parse_from([&flags[..], &dir[..], mode].concat())
+            else {
+                unreachable!("not read as join");
+            };
+            join(args, file.as_bytes()).await.unwrap();
+        }
+        assert_eq!(saved_mode(&dir), Some(ConnectorMode::Proxy));
     }
 }

@@ -8,6 +8,7 @@
 //! chord server add db-1 --ssh db-1
 //! chord server allow web-1 db-1 --tcp 5432
 //! chord server port app-1 15432 10.0.5.20:5432
+//! chord server renew
 //! ```
 //!
 //! `init` makes, in one folder, everything a relay running from a signed
@@ -18,16 +19,21 @@
 //! appends it to the permissions file and signs the file again. `allow`
 //! appends a permission, or more ports to one already there, and signs the
 //! file again. `port` appends a port for a connector in proxy mode to
-//! listen on, and signs the file again. Each is a short sequence over `chord-ca` and `chord-relay`
-//! and does nothing those cannot, so the folder is one that `chord ca …
+//! listen on, and signs the file again. Each is a short sequence over
+//! `chord-ca` and `chord-relay` and does nothing those cannot, so the folder is one that `chord ca …
 //! --dir` and `chord relay run` read flag for flag, and every check of a
 //! permission is the `ca` crate's.
+//!
+//! `renew` extends whatever is about to expire: the relay's certificate,
+//! connectors' certificates, and the signed file, which ends with the
+//! certificate that signed it. The authority is the one thing it cannot.
 //!
 //! The folder is flat: `chord ca init`'s files as they always are, beside a
 //! connector's `identity/` when the same machine runs one, and `connectors/`,
 //! where `add` writes one file per connector, `<name>.join`, for the person
-//! to copy to its machine and join with `chord connector join`. `permissions.toml` stays the one record of connectors and
-//! permissions: `add`, `allow` and `port` append to it, and `allow` otherwise
+//! to copy to its machine and join with `chord connector join`, and keeps its
+//! certificate, `<name>.crt`, to know when it ends. `permissions.toml` stays
+//! the one record of connectors and permissions: `add`, `allow` and `port` append to it, and `allow` otherwise
 //! changes only the value of one permission's `ports`, so every other line
 //! a person wrote stays as it was.
 //!
@@ -36,15 +42,15 @@
 //! file held in memory, so the file is written on neither, and makes it a
 //! service. The destination is kept on the connector's entry, so `allow`
 //! and `port` then put each new signed file in place there themselves and
-//! restart the connector; a connector without one is still told what to
-//! copy.
+//! restart the connector, and `renew` its new certificate; a connector
+//! without one is still told what to copy.
 
 use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::io::Write as _;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, anyhow, bail};
 use boring::x509::X509;
@@ -57,28 +63,32 @@ use chord_common::{
 };
 use chord_connector::config::DEFAULT_IDENTITY_DIR;
 use chord_connector::join::Joining;
+use chord_identity::Expiry;
+use chord_identity::expiry::WARNING_WINDOW;
 use clap::{Args, Parser, Subcommand};
 use ipnet::Ipv4Net;
 use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::ssh::{Remote, SERVICE, SERVICE_UNIT_PATH, service_unit, shell_word};
+use crate::status::{Expiries, authority_line};
 
 /// Beside the connector's default identity directory, `/var/lib/chord/identity`.
-const DEFAULT_DIR: &str = "/var/lib/chord";
+pub const DEFAULT_DIR: &str = "/var/lib/chord";
 
 /// The relay's name in its certificate. Nothing checks it when the relay
 /// runs from a signed file; it is the name the quickstart has always used.
-const RELAY_NAME: &str = "file-1";
+pub const RELAY_NAME: &str = "file-1";
 
 /// The quickstart's range, chosen by the owner for A29 with no flag to
 /// change it: room for 253 connectors.
 const NETWORK_RANGE: &str = "100.96.0.0/24";
 
 const PERMISSIONS_FILE: &str = "permissions.toml";
-const SIGNED_FILE: &str = "permissions.signed";
+pub const SIGNED_FILE: &str = "permissions.signed";
 
-/// Where `add` writes each connector's file, inside the server's folder.
+/// Where each connector's certificate is kept, and where `add` writes the
+/// file it joins with, inside the server's folder.
 const CONNECTORS_DIR: &str = "connectors";
 
 /// What the connector logs once its tunnel is up, in `chord-connector`'s
@@ -176,6 +186,11 @@ enum Action {
         #[arg(value_name = "ADDRESS[:PORT]")]
         to: String,
     },
+
+    /// Extend for a year everything that expires within 30 days: the
+    /// relay's certificate, connectors' certificates and the signed file. It
+    /// says what it did about each, and what to run on which machine.
+    Renew,
 }
 
 /// Exactly one protocol. TCP and UDP take ports, separated by commas, each
@@ -308,6 +323,10 @@ pub async fn run(args: Vec<OsString>) -> Result<()> {
             );
             Ok(())
         }
+        Action::Renew => {
+            print!("{}", renew(&command.dir, &Remote::new)?);
+            Ok(())
+        }
     }
 }
 
@@ -318,7 +337,7 @@ fn split_ports(text: &str) -> Vec<String> {
 
 /// Sets up `dir` for a relay connectors dial at `address`, and returns what
 /// to tell the person who asked.
-fn init(dir: &Path, address: &str) -> Result<String> {
+pub fn init(dir: &Path, address: &str) -> Result<String> {
     if is_set_up(dir) {
         bail!(
             "{} is already set up to host Chord, so nothing was changed. Start the relay with: {}",
@@ -375,7 +394,7 @@ fn init(dir: &Path, address: &str) -> Result<String> {
 
     Ok(format!(
         "{dir} is ready to host Chord:\n  \
-         a certificate authority, so this machine can sign (lasts a year)\n  \
+         a certificate authority, so this machine can sign (lasts ten years)\n  \
          a certificate for the relay at {address}\n  \
          addresses for connectors from {NETWORK_RANGE}\n  \
          {PERMISSIONS_FILE}, naming no connectors yet, signed into {SIGNED_FILE} (lasts a year)\n\
@@ -400,7 +419,7 @@ async fn run_relay(dir: &Path) -> Result<()> {
 ///
 /// Everything that can refuse is checked, and the new file signed in memory,
 /// before anything is written, so a refusal changes nothing.
-fn add(dir: &Path, name: &str) -> Result<String> {
+pub fn add(dir: &Path, name: &str) -> Result<String> {
     let file = join_file(dir, name);
     let new = new_connector(dir, name, None)?;
     if file.exists() {
@@ -414,6 +433,7 @@ fn add(dir: &Path, name: &str) -> Result<String> {
     // failure part way leaves the permissions file as it was, and the file
     // left behind is refused above with what to do.
     write_join_file(dir, &file, &new.joining)?;
+    keep_certificate(dir, name, &new.joining)?;
     replace(&dir.join(SIGNED_FILE), &new.signed)?;
     replace(&dir.join(PERMISSIONS_FILE), new.text.as_bytes())?;
 
@@ -593,6 +613,8 @@ fn add_over_ssh(
         ));
     }
 
+    keep_certificate(dir, name, &new.joining)
+        .with_context(|| format!("{name} has joined, but its certificate could not be kept"))?;
     let connected = if has_connected(remote, wait) {
         format!("{name} is connected.\n")
     } else {
@@ -734,6 +756,22 @@ fn join_file(dir: &Path, name: &str) -> PathBuf {
     dir.join(CONNECTORS_DIR).join(format!("{name}.join"))
 }
 
+/// Where the folder keeps a connector's certificate, so it knows when the
+/// certificate ends.
+pub fn connector_certificate(dir: &Path, name: &str) -> PathBuf {
+    dir.join(CONNECTORS_DIR).join(format!("{name}.crt"))
+}
+
+fn keep_certificate(dir: &Path, name: &str, joining: &Joining) -> Result<()> {
+    let connectors = dir.join(CONNECTORS_DIR);
+    std::fs::create_dir_all(&connectors)
+        .with_context(|| format!("make {}", connectors.display()))?;
+    replace(
+        &connector_certificate(dir, name),
+        joining.certificate_pem.as_bytes(),
+    )
+}
+
 /// Refuses unless `dir` holds what `init` wrote.
 fn check_set_up(dir: &Path) -> Result<()> {
     let set_up = [
@@ -749,7 +787,7 @@ fn check_set_up(dir: &Path) -> Result<()> {
 /// `permissions.toml`'s text, and what it compiles to as it stands.
 /// Signing over a person's broken edit would lose it, so it is theirs to fix
 /// first, with the file's own error; `command` is what to run again after.
-fn compile_as_it_stands(dir: &Path, command: &str) -> Result<(String, Compiled)> {
+pub fn compile_as_it_stands(dir: &Path, command: &str) -> Result<(String, Compiled)> {
     let path = dir.join(PERMISSIONS_FILE);
     let text =
         std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
@@ -928,6 +966,259 @@ fn port(
         &listening.policy,
         &delivered,
     ))
+}
+
+/// What `renew` found to extend.
+struct Due<'a> {
+    relay: bool,
+    /// Those whose certificate is about to expire, and those whose
+    /// certificate the folder does not hold, so cannot say when it does.
+    connectors: Vec<(&'a CompiledConnector, Option<Expiry>)>,
+    signed: bool,
+}
+
+impl<'a> Due<'a> {
+    fn among(expiries: &Expiries, compiled: &'a Compiled, now: SystemTime) -> Self {
+        Self {
+            relay: expiries.relay.is_near(now),
+            connectors: compiled
+                .connectors
+                .iter()
+                .zip(&expiries.connectors)
+                .map(|(connector, (_, expiry))| (connector, *expiry))
+                .filter(|(_, expiry)| expiry.is_none_or(|expiry| expiry.is_near(now)))
+                .collect(),
+            signed: expiries.signed.is_some_and(|expiry| expiry.is_near(now)),
+        }
+    }
+
+    fn is_nothing(&self) -> bool {
+        !self.relay && self.connectors.is_empty() && !self.signed
+    }
+
+    fn names(&self, connector: &str) -> bool {
+        self.connectors.iter().any(|(due, _)| due.name == connector)
+    }
+
+    /// Each thing to extend, a line each.
+    fn in_words(&self, expiries: &Expiries, now: SystemTime) -> String {
+        let mut words = String::new();
+        if self.relay {
+            let _ = writeln!(
+                words,
+                "  the relay's certificate {}",
+                expiries.relay.in_words(now)
+            );
+        }
+        for (connector, expiry) in &self.connectors {
+            let name = &connector.name;
+            let _ = match expiry {
+                Some(expiry) => {
+                    writeln!(words, "  {name}'s certificate {}", expiry.in_words(now))
+                }
+                None => writeln!(words, "  {name} was added before certificates were kept"),
+            };
+        }
+        if let Some(expiry) = expiries.signed
+            && self.signed
+        {
+            let _ = writeln!(words, "  the signed file {}", expiry.in_words(now));
+        }
+        words
+    }
+}
+
+/// Extends for a year everything in `dir` that is about to expire, and
+/// returns what to tell the person who asked. A connector added with `--ssh`
+/// has what it needs put in place over `reach`, and is restarted.
+///
+/// Everything that can refuse is checked, and the file signed in memory,
+/// before anything is written, so a refusal changes nothing. A failure after
+/// that says what was already done, since what it told the person to carry
+/// to a machine is still theirs to carry.
+fn renew(dir: &Path, reach: &dyn Fn(&str) -> Remote) -> Result<String> {
+    check_set_up(dir)?;
+    let (_, compiled) = compile_as_it_stands(dir, "chord server renew")?;
+    let expiries = Expiries::read(dir, &compiled)?;
+    let now = SystemTime::now();
+    let due = Due::among(&expiries, &compiled, now);
+    let window = WARNING_WINDOW.as_secs() / (24 * 60 * 60);
+    if due.is_nothing() {
+        let authority = if expiries.authority.is_near(now) {
+            authority_line(expiries.authority, now)
+        } else {
+            String::new()
+        };
+        return Ok(format!(
+            "Nothing expires within {window} days, so nothing was changed.\n{authority}"
+        ));
+    }
+    for (connector, _) in &due.connectors {
+        check_name(&connector.name)?;
+        let file = join_file(dir, &connector.name);
+        if connector.ssh.is_none() && file.exists() {
+            bail!(
+                "{} already exists, so nothing was changed. If {} has joined with it, remove it and run {} again.",
+                file.display(),
+                connector.name,
+                with_dir("chord server renew", dir)
+            );
+        }
+    }
+
+    // Signed before any connector's file is made, so each carries the newest
+    // signed file: a connector refuses one older than it last applied.
+    let signed = if due.signed {
+        let trust_domain = TrustDomain::parse(TrustDomain::DEVELOPMENT)?;
+        chord_ca::sign::sign(dir, trust_domain, &compiled, DEV_CA_LIFETIME)
+            .context("sign the permissions file")?
+    } else {
+        let path = dir.join(SIGNED_FILE);
+        std::fs::read(&path).with_context(|| format!("read {}", path.display()))?
+    };
+
+    let mut said = format!(
+        "Expiring within {window} days, or not known:\n{}\n",
+        due.in_words(&expiries, now)
+    );
+    extend(dir, &compiled, &due, &signed, reach, &mut said).map_err(|error| {
+        anyhow!(
+            "{said}\n{error:#}\nWhat is said above was done. Run {} again for the rest.",
+            with_dir("chord server renew", dir)
+        )
+    })?;
+    said += &left_as_it_was(&expiries, &due, now);
+    Ok(said)
+}
+
+/// Extends what is `due`, adding to `said` what became of each as it goes.
+///
+/// The signed file is replaced here only after the connectors' certificates,
+/// so a renewal stopped part way is still due the file, and running it again
+/// delivers it to every connector.
+fn extend(
+    dir: &Path,
+    compiled: &Compiled,
+    due: &Due,
+    signed: &[u8],
+    reach: &dyn Fn(&str) -> Remote,
+    said: &mut String,
+) -> Result<()> {
+    let trust_domain = TrustDomain::parse(TrustDomain::DEVELOPMENT)?;
+    if due.relay {
+        let (dns_names, addresses) = relay_address(dir)?;
+        let relay = RelayName::parse(RELAY_NAME)?;
+        DevPki::open(dir, trust_domain.clone())
+            .and_then(|pki| {
+                pki.issue_relay_certificate_lasting(&relay, &dns_names, &addresses, DEV_CA_LIFETIME)
+            })
+            .context("issue the relay a new certificate")?;
+        let _ = writeln!(
+            said,
+            "the relay has a new certificate; stop `{run}` and start it again",
+            run = with_dir("chord server run", dir)
+        );
+    }
+
+    // The connectors whose new identity brought them `signed` with it.
+    let mut has_signed = Vec::new();
+    for (connector, _) in &due.connectors {
+        let name = &connector.name;
+        let joining = joining_for(dir, name, connector.id, trust_domain.clone(), signed)?;
+        let Some(destination) = &connector.ssh else {
+            let file = join_file(dir, name);
+            write_join_file(dir, &file, &joining)?;
+            // Said before the certificate is kept, so a failure to keep it
+            // still says what was written.
+            let _ = write!(
+                said,
+                "{name} has a new certificate, in one file. It holds {name}'s private key, so copy it to {name} only by a way you trust:\n  \
+                 {file}\n\
+                 On {name}, stop its connector and run `sudo chord connector join {name}.join`, which starts it again with the new certificate. Then delete the file on both machines.\n",
+                file = file.display()
+            );
+            keep_certificate(dir, name, &joining)?;
+            has_signed.push(name.as_str());
+            continue;
+        };
+        match rejoin(&reach(destination), name, &joining) {
+            Ok(()) => {
+                // Kept only now: until the machine has it, the folder must
+                // go on saying the old one is about to expire.
+                let _ = writeln!(
+                    said,
+                    "{name}: its new certificate is in place and it has restarted."
+                );
+                keep_certificate(dir, name, &joining)?;
+                has_signed.push(name.as_str());
+            }
+            Err(error) => {
+                let _ = writeln!(
+                    said,
+                    "{error:#}\n{name}: its certificate is still the old one here, so run {} again once that is fixed.",
+                    with_dir("chord server renew", dir)
+                );
+            }
+        }
+    }
+
+    if due.signed {
+        replace(&dir.join(SIGNED_FILE), signed)?;
+        let _ = writeln!(said, "{SIGNED_FILE} is signed again (lasts a year).");
+        let delivered: Vec<(&str, Delivery)> = compiled
+            .connectors
+            .iter()
+            .filter(|connector| !has_signed.contains(&connector.name.as_str()))
+            .map(|connector| (connector.name.as_str(), deliver(connector, signed, reach)))
+            .collect();
+        *said += &deliveries_in_words(dir, &delivered);
+    }
+    Ok(())
+}
+
+/// Gives the connector `name` its new certificate on the machine `remote`
+/// reaches, and restarts it there.
+fn rejoin(remote: &Remote, name: &str, joining: &Joining) -> Result<()> {
+    // Root's path may not hold the place the login finds it.
+    let found = remote.run("find chord", "command -v chord")?;
+    let files = remote.upload(&[("its new certificate", joining.to_text().as_bytes())])?;
+    remote.as_root(
+        &format!("put it in place and restart {name}"),
+        &format!(
+            "{chord} connector join \"$1\" --no-start && systemctl restart {SERVICE}",
+            chord = shell_word(found.trim())
+        ),
+        &files,
+    )?;
+    Ok(())
+}
+
+/// The days left of what `renew` did not touch.
+fn left_as_it_was(expiries: &Expiries, due: &Due, now: SystemTime) -> String {
+    let mut words = format!(
+        "\nNot changed:\n  {}",
+        authority_line(expiries.authority, now)
+    );
+    if !due.relay {
+        let _ = writeln!(
+            words,
+            "  the relay's certificate {}",
+            expiries.relay.in_words(now)
+        );
+    }
+    for (name, expiry) in &expiries.connectors {
+        if let Some(expiry) = expiry
+            && !due.names(name)
+        {
+            let _ = writeln!(words, "  {name}'s certificate {}", expiry.in_words(now));
+        }
+    }
+    if let Some(expiry) = expiries.signed
+        && !due.signed
+    {
+        let _ = writeln!(words, "  the signed file {}", expiry.in_words(now));
+    }
+    words
 }
 
 /// What became of the new signed file for one connector that needs it.
@@ -1422,36 +1713,50 @@ fn with_ports(text: &str, line: &toml::Spanned<Vec<String>>, ports: &[String]) -
 }
 
 /// The relay's certificate, in the folder.
-fn relay_certificate(dir: &Path) -> Result<PathBuf> {
+pub fn relay_certificate(dir: &Path) -> Result<PathBuf> {
     Ok(dir.join(pki_files::relay_cert(&RelayName::parse(RELAY_NAME)?)))
 }
 
-/// The URL connectors dial the relay at. The relay's certificate holds
-/// exactly the name or address `init --address` was given, and the relay
-/// listens on port 443, as `init` assumes.
-fn relay_url(dir: &Path) -> Result<HttpsUrl> {
+/// The names and addresses connectors dial the relay at: those its
+/// certificate holds, which is exactly what `init --address` was given.
+fn relay_address(dir: &Path) -> Result<(Vec<String>, Vec<IpAddr>)> {
     let path = relay_certificate(dir)?;
     let pem = std::fs::read(&path).with_context(|| format!("read {}", path.display()))?;
     // The file holds the relay's certificate first, then the relay CA's.
     let certificate = X509::from_pem(&pem)
         .with_context(|| format!("read the certificate in {}", path.display()))?;
 
-    let mut dns_name = None;
-    let mut ipv4 = None;
+    let mut dns_names = Vec::new();
+    let mut addresses = Vec::new();
     if let Some(names) = certificate.subject_alt_names() {
         for name in &names {
-            if dns_name.is_none() {
-                dns_name = name.dnsname().map(str::to_owned);
-            }
-            if ipv4.is_none() {
-                ipv4 = name
-                    .ipaddress()
-                    .and_then(|bytes| <[u8; 4]>::try_from(bytes).ok())
-                    .map(Ipv4Addr::from);
-            }
+            dns_names.extend(name.dnsname().map(str::to_owned));
+            addresses.extend(name.ipaddress().and_then(ip_address));
         }
     }
-    let Some(host) = dns_name.or_else(|| ipv4.map(|address| address.to_string())) else {
+    Ok((dns_names, addresses))
+}
+
+/// The address a certificate writes as these bytes: four for IPv4, sixteen
+/// for IPv6.
+fn ip_address(bytes: &[u8]) -> Option<IpAddr> {
+    <[u8; 4]>::try_from(bytes)
+        .map(IpAddr::from)
+        .or_else(|_| <[u8; 16]>::try_from(bytes).map(IpAddr::from))
+        .ok()
+}
+
+/// The URL connectors dial the relay at. The relay listens on port 443, as
+/// `init` assumes.
+fn relay_url(dir: &Path) -> Result<HttpsUrl> {
+    let path = relay_certificate(dir)?;
+    let (dns_names, addresses) = relay_address(dir)?;
+    let ipv4 = addresses.iter().find(|address| address.is_ipv4());
+    let Some(host) = dns_names
+        .into_iter()
+        .next()
+        .or_else(|| ipv4.map(ToString::to_string))
+    else {
         bail!(
             "{} names no address connectors dial the relay at",
             path.display()
@@ -1484,7 +1789,7 @@ fn relay_args(dir: &Path) -> Result<Vec<OsString>> {
 
 /// Set up means it can sign, or has a permissions file to lose. A
 /// connector's identity alone does not count, nor does `connectors/`.
-fn is_set_up(dir: &Path) -> bool {
+pub fn is_set_up(dir: &Path) -> bool {
     dir.join(pki_files::ROOT_CERT).exists() || dir.join(PERMISSIONS_FILE).exists()
 }
 
@@ -1501,7 +1806,7 @@ fn not_set_up(dir: &Path) -> anyhow::Error {
 
 /// `command`, with `--dir` when the folder is not the default, so it can be
 /// copied as it is printed.
-fn with_dir(command: &str, dir: &Path) -> String {
+pub fn with_dir(command: &str, dir: &Path) -> String {
     if dir == Path::new(DEFAULT_DIR) {
         command.to_owned()
     } else {
@@ -1569,6 +1874,7 @@ range = "{NETWORK_RANGE}"
 #[allow(clippy::unwrap_used, reason = "a test that fails may stop")]
 mod tests {
     use std::collections::BTreeMap;
+    use std::net::Ipv4Addr;
 
     use chord_ca::permissions::Compiled;
     use chord_relay::config::RelayConfig;
@@ -1649,7 +1955,11 @@ mod tests {
     #[test]
     fn init_says_how_to_add_a_connector() {
         let dir = scratch("comments");
-        init(&dir, "relay.example.com").unwrap();
+        let said = init(&dir, "relay.example.com").unwrap();
+        assert!(
+            said.contains("so this machine can sign (lasts ten years)\n"),
+            "{said}"
+        );
         let text = permissions_in(&dir);
         assert!(text.contains("chord server add <its name>"), "{text}");
         assert!(text.contains("chord server allow web-1 db-1"), "{text}");
@@ -1908,9 +2218,14 @@ protocol = "icmp""#,
         let documents = chord_proto::signed_file::decode(&joining.signed).unwrap();
         assert_eq!(documents.len(), 1);
         assert_eq!(documents[0].connector_id, web_before.id.to_string());
-        assert!(
-            !dir.join(CONNECTORS_DIR).join("web-1").exists(),
-            "add writes the one file and no folder"
+        let connectors: Vec<PathBuf> = files_in(&dir.join(CONNECTORS_DIR)).into_keys().collect();
+        assert_eq!(
+            connectors,
+            ["db-1.crt", "db-1.join", "web-1.crt", "web-1.join"].map(PathBuf::from)
+        );
+        assert_eq!(
+            std::fs::read_to_string(connector_certificate(&dir, "web-1")).unwrap(),
+            joining.certificate_pem
         );
         #[cfg(unix)]
         {
@@ -2190,7 +2505,7 @@ protocol = "icmp""#,
 
         let files = std::fs::read_dir(dir.join(CONNECTORS_DIR)).unwrap().count();
         assert_eq!(
-            files, 3,
+            files, 6,
             "allow writes nothing for the connectors' machines"
         );
 
@@ -2432,6 +2747,10 @@ protocol = "icmp""#,
         let joining = Joining::from_text(&sent).unwrap();
         assert_eq!(joining.name, "web-1");
         assert_eq!(joining.check().unwrap(), connector(&compiled, "web-1").id);
+        assert_eq!(
+            std::fs::read_to_string(connector_certificate(&dir, "web-1")).unwrap(),
+            joining.certificate_pem
+        );
 
         assert!(said.starts_with("web-1 is added"), "{said}");
         assert!(said.ends_with("web-1 is connected.\n"), "{said}");
@@ -2764,6 +3083,239 @@ protocol = "icmp""#,
             "{said}"
         );
         assert!(!said.contains("Copy"), "{said}");
+    }
+
+    const AN_HOUR: Duration = Duration::from_secs(60 * 60);
+
+    fn development() -> TrustDomain {
+        TrustDomain::parse(TrustDomain::DEVELOPMENT).unwrap()
+    }
+
+    /// Leaves the relay's certificate an hour to live.
+    fn relay_expires_soon(dir: &Path) {
+        let (dns_names, addresses) = relay_address(dir).unwrap();
+        DevPki::open(dir, development())
+            .unwrap()
+            .issue_relay_certificate_lasting(
+                &RelayName::parse(RELAY_NAME).unwrap(),
+                &dns_names,
+                &addresses,
+                AN_HOUR,
+            )
+            .unwrap();
+    }
+
+    /// Leaves `name`'s certificate, as the folder knows it, an hour to live.
+    fn connector_expires_soon(dir: &Path, name: &str) {
+        let id = connector(&compile(&permissions_in(dir)), name).id;
+        let identity = DevPki::open(dir, development())
+            .unwrap()
+            .identity_lasting(id, AN_HOUR)
+            .unwrap();
+        std::fs::write(connector_certificate(dir, name), identity.certificate_pem).unwrap();
+    }
+
+    /// Leaves the signed file an hour to live.
+    fn signed_file_expires_soon(dir: &Path) {
+        let compiled = compile(&permissions_in(dir));
+        let signed = chord_ca::sign::sign(dir, development(), &compiled, AN_HOUR).unwrap();
+        std::fs::write(dir.join(SIGNED_FILE), signed).unwrap();
+    }
+
+    fn status_of(dir: &Path) -> String {
+        crate::status::describe(dir, &dir.join("no-identity")).unwrap()
+    }
+
+    /// web-1 added with `--ssh`; db-1 by hand, and its join file deleted
+    /// since, as `add` says to.
+    fn web_by_ssh_and_db_by_hand(scratch_name: &str) -> PathBuf {
+        let dir = with_connectors(scratch_name, &["db-1"]);
+        std::fs::remove_file(join_file(&dir, "db-1")).unwrap();
+        let ssh = stand_in(&format!("{scratch_name}-adding"), "");
+        add_through(&dir, &ssh, "web-1", QUICK).unwrap();
+        dir
+    }
+
+    #[test]
+    fn renewing_a_fresh_folder_changes_nothing() {
+        let dir = with_connectors("renew-fresh", &["web-1"]);
+        let before = files_in(&dir);
+        assert_eq!(
+            renew(&dir, &Remote::new).unwrap(),
+            "Nothing expires within 30 days, so nothing was changed.\n"
+        );
+        assert_eq!(files_in(&dir), before);
+
+        let empty = scratch("renew-empty");
+        init(&empty, "relay.example.com").unwrap();
+        let said = renew(&empty, &Remote::new).unwrap();
+        assert!(said.starts_with("Nothing expires"), "{said}");
+    }
+
+    #[test]
+    fn everything_about_to_expire_is_renewed() {
+        let dir = web_by_ssh_and_db_by_hand("renew-all");
+        relay_expires_soon(&dir);
+        connector_expires_soon(&dir, "web-1");
+        signed_file_expires_soon(&dir);
+        // A certificate the folder does not hold counts as about to expire.
+        std::fs::remove_file(connector_certificate(&dir, "db-1")).unwrap();
+        assert!(status_of(&dir).contains("chord server renew"));
+
+        let permissions = permissions_in(&dir);
+        let ssh = stand_in("renew-all-stand-in", "");
+        let reach = |destination: &str| Remote::with_program(destination, &ssh.program);
+        let said = renew(&dir, &reach).unwrap();
+
+        assert!(
+            said.contains(&format!(
+                "the relay has a new certificate; stop `chord server run --dir {}` and start it again\n",
+                dir.display()
+            )),
+            "{said}"
+        );
+        assert_eq!(
+            relay_address(&dir).unwrap(),
+            (vec!["relay.example.com".to_owned()], Vec::new())
+        );
+        assert_eq!(permissions_in(&dir), permissions);
+
+        // Over SSH: the new identity, then the restart, under one sudo.
+        let signed = std::fs::read(dir.join(SIGNED_FILE)).unwrap();
+        let calls = ssh.calls();
+        let shapes: Vec<(&str, &str)> = calls
+            .iter()
+            .map(|call| (call.terminal.as_str(), call.destination.as_str()))
+            .collect();
+        assert_eq!(shapes, [("-T", "web-1"), ("-T", "web-1"), ("-t", "web-1")]);
+        let sent = String::from_utf8(calls[1].stdin.clone().unwrap()).unwrap();
+        let joining = Joining::from_text(&sent).unwrap();
+        let compiled = compile(&permissions);
+        assert_eq!(joining.check().unwrap(), connector(&compiled, "web-1").id);
+        assert_eq!(joining.signed, signed, "it carries the newest signed file");
+        assert_eq!(
+            std::fs::read_to_string(connector_certificate(&dir, "web-1")).unwrap(),
+            joining.certificate_pem
+        );
+        let root = &calls[2].command;
+        let join = root.find(" connector join \"$1\" --no-start").unwrap();
+        let restart = root.find("&& systemctl restart chord-connector").unwrap();
+        assert!(root.contains("/usr/local/bin/chord"), "{root}");
+        assert!(join < restart, "{root}");
+        assert!(
+            said.contains("web-1: its new certificate is in place and it has restarted.\n"),
+            "{said}"
+        );
+
+        // By hand: one file, which carries the newest signed file too.
+        let text = std::fs::read_to_string(join_file(&dir, "db-1")).unwrap();
+        let joining = Joining::from_text(&text).unwrap();
+        assert_eq!(joining.check().unwrap(), connector(&compiled, "db-1").id);
+        assert_eq!(joining.signed, signed);
+        for line in [
+            "On db-1, stop its connector and run `sudo chord connector join db-1.join`",
+            "which starts it again with the new certificate",
+            "delete the file on both machines",
+        ] {
+            assert!(said.contains(line), "{line}: {said}");
+        }
+
+        assert!(
+            said.contains("permissions.signed is signed again (lasts a year).\n"),
+            "{said}"
+        );
+        assert!(!said.contains("needs the new signed file"), "{said}");
+        let (_, not_changed) = said.split_once("\nNot changed:\n").unwrap();
+        assert!(
+            not_changed.starts_with("  the authority expires "),
+            "{said}"
+        );
+        assert_eq!(not_changed.lines().count(), 1, "{said}");
+        assert!(!status_of(&dir).contains("renew"), "{}", status_of(&dir));
+    }
+
+    #[test]
+    fn a_signed_file_renewed_alone_goes_to_every_connector() {
+        let dir = web_by_ssh_and_db_by_hand("renew-signed");
+        signed_file_expires_soon(&dir);
+        let certificate = std::fs::read(connector_certificate(&dir, "web-1")).unwrap();
+        let ssh = stand_in("renew-signed-stand-in", "");
+        let reach = |destination: &str| Remote::with_program(destination, &ssh.program);
+        let said = renew(&dir, &reach).unwrap();
+
+        let calls = ssh.calls();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(
+            calls[0].stdin,
+            Some(std::fs::read(dir.join(SIGNED_FILE)).unwrap())
+        );
+        assert!(puts_in_place(&calls[1]), "{}", calls[1].command);
+        assert!(
+            said.contains("db-1 needs the new signed file. Copy\n"),
+            "{said}"
+        );
+        assert!(!said.contains("the relay has a new certificate"), "{said}");
+        assert!(
+            said.contains("Not changed:\n  the authority expires "),
+            "{said}"
+        );
+        assert!(said.contains("  web-1's certificate expires "), "{said}");
+        assert_eq!(
+            std::fs::read(connector_certificate(&dir, "web-1")).unwrap(),
+            certificate
+        );
+        assert!(!status_of(&dir).contains("renew"));
+    }
+
+    /// With the signed file good for months, a connector's file still
+    /// carries it, as it stands.
+    #[test]
+    fn a_certificate_renewed_alone_leaves_the_signed_file() {
+        let dir = web_by_ssh_and_db_by_hand("renew-certificate");
+        connector_expires_soon(&dir, "db-1");
+        let signed = std::fs::read(dir.join(SIGNED_FILE)).unwrap();
+        renew(&dir, &Remote::new).unwrap();
+
+        let text = std::fs::read_to_string(join_file(&dir, "db-1")).unwrap();
+        assert_eq!(Joining::from_text(&text).unwrap().signed, signed);
+        assert_eq!(std::fs::read(dir.join(SIGNED_FILE)).unwrap(), signed);
+    }
+
+    /// A machine that could not be reached still holds its old certificate,
+    /// so the folder goes on saying so.
+    #[test]
+    fn a_machine_that_was_not_renewed_is_still_to_renew() {
+        let dir = web_by_ssh_and_db_by_hand("renew-fails");
+        connector_expires_soon(&dir, "web-1");
+        let ssh = stand_in(
+            "renew-fails-stand-in",
+            "  *'connector join'*) echo 'it broke'; exit 1 ;;",
+        );
+        let reach = |destination: &str| Remote::with_program(destination, &ssh.program);
+        let said = renew(&dir, &reach).unwrap();
+        assert!(said.contains("it broke"), "{said}");
+        assert!(
+            said.contains(
+                "web-1: its certificate is still the old one here, so run chord server renew"
+            ),
+            "{said}"
+        );
+        assert!(!said.contains("is in place"), "{said}");
+        assert!(status_of(&dir).contains("(0 days), run `chord server renew"));
+    }
+
+    #[test]
+    fn a_renewal_over_a_join_file_still_there_changes_nothing() {
+        let dir = with_connectors("renew-refused", &["web-1"]);
+        relay_expires_soon(&dir);
+        connector_expires_soon(&dir, "web-1");
+        let before = files_in(&dir);
+        let refusal = renew(&dir, &Remote::new).unwrap_err().to_string();
+        assert!(
+            refusal.contains("web-1.join already exists, so nothing was changed"),
+            "{refusal}"
+        );
+        assert_eq!(files_in(&dir), before);
     }
 
     /// The waiting for its log can need a second `sudo`, so the sentence

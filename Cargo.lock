@@ -408,6 +408,7 @@ dependencies = [
  "chord-ca",
  "chord-common",
  "chord-connector",
+ "chord-identity",
  "chord-proto",
  "chord-relay",
  "clap",

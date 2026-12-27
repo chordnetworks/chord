@@ -25,6 +25,7 @@ use chord_identity::{
 use chord_proto::v1::AckResult;
 use chord_proto::{
     ConnectorConfiguration, DocumentError, DocumentSigner, DocumentVerifier, RenewalOverrides,
+    signer_expiry,
 };
 use coset::{CborSerializable, CoseSign1};
 use rcgen::{
@@ -243,6 +244,24 @@ fn a_signed_document_says_when_its_signature_expires() {
         left + Duration::from_secs(60) > AN_HOUR && left <= AN_HOUR,
         "the signing certificate's hour, less the moment taken: {left:?}"
     );
+}
+
+/// Reporting on a document says the same of its end as signing it did, and
+/// needs no root to.
+#[test]
+fn a_document_says_when_its_signer_expires() {
+    let pki = fresh_pki();
+    let signer = signer(&pki);
+    let bytes = signer
+        .sign(&configuration(&pki), connector(A), 1)
+        .unwrap()
+        .bytes;
+
+    let expiry = signer_expiry(&bytes).unwrap();
+    assert_eq!(expiry.at, signer.expires());
+    assert!(expiry.is_near(SystemTime::now()));
+
+    assert!(signer_expiry(b"not a document").is_err());
 }
 
 #[test]

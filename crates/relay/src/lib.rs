@@ -16,6 +16,7 @@ pub mod config;
 pub mod connection;
 pub mod control;
 pub mod documents;
+pub mod expiry_warnings;
 pub mod forwarding;
 pub mod identity;
 pub mod ipam;

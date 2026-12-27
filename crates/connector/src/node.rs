@@ -87,6 +87,7 @@ use crate::control::{ControlSettings, keep_control_session};
 use crate::desired_state::ConfigurationKeeper;
 use crate::desired_state::ConfigurationWatch;
 use crate::enroll::{EnrollError, EnrollmentRequest, enroll};
+use crate::expiry;
 use crate::fronting::Fronting;
 use crate::identity::IdentityStore;
 use crate::identity_secret::SecretError;
@@ -259,8 +260,9 @@ enum PortsHere {
     Ignored { said: bool },
 }
 
-/// The control session and certificate renewal, stopped when the node is
-/// dropped — including when it fails to start.
+/// The control session and certificate renewal, or with a signed file the
+/// daily warnings, stopped when the node is dropped, including when it fails
+/// to start.
 #[derive(Debug)]
 struct BackgroundTasks(Vec<JoinHandle<()>>);
 
@@ -329,7 +331,7 @@ impl OverlayNode {
             ]),
             ConfigurationSource::SignedFile(path) => {
                 apply_signed_file(&mut keeper, path, certificate.connector)?;
-                BackgroundTasks(vec![tokio::spawn(hold_while_running(keeper, told_removed))])
+                signed_file_tasks(path, identity, keeper, told_removed)
             }
         };
         keep_identity_copied(&config, identity_changed, &mut background);
@@ -1030,6 +1032,19 @@ fn apply_signed_file(
             path.display()
         ))),
     }
+}
+
+/// What runs beside a node started from the signed file at `path`.
+fn signed_file_tasks(
+    path: &Path,
+    identity: IdentityStore,
+    keeper: ConfigurationKeeper,
+    told_removed: watch::Sender<bool>,
+) -> BackgroundTasks {
+    BackgroundTasks(vec![
+        tokio::spawn(hold_while_running(keeper, told_removed)),
+        tokio::spawn(expiry::warn_daily(identity, path.to_owned())),
+    ])
 }
 
 /// What a control session would hold while the node runs, held by a task

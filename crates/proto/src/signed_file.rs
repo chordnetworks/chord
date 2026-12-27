@@ -7,9 +7,11 @@
 //! reads the file verifies each one exactly as it would verify one sent:
 //! nothing here is trusted because it came from a file.
 
+use chord_identity::Expiry;
 use prost::Message;
 use thiserror::Error;
 
+use crate::document::{DocumentError, signer_expiry};
 use crate::v1::{ConnectorDocument, SignedDocuments};
 
 /// Far more than any file of documents needs, and little enough that a
@@ -23,6 +25,9 @@ pub enum SignedFileError {
 
     #[error("it is not a file `chord ca sign` wrote: {0}")]
     Undecodable(#[from] prost::DecodeError),
+
+    #[error("a document in it cannot be read: {0}")]
+    Document(#[from] DocumentError),
 }
 
 pub fn encode(documents: Vec<ConnectorDocument>) -> Vec<u8> {
@@ -34,6 +39,17 @@ pub fn decode(bytes: &[u8]) -> Result<Vec<ConnectorDocument>, SignedFileError> {
         return Err(SignedFileError::TooLarge(bytes.len()));
     }
     Ok(SignedDocuments::decode(bytes)?.documents)
+}
+
+/// When the file ends, or `None` for one naming no connectors, which holds
+/// nothing to end. One certificate signs every document in a file, so the
+/// first says it for all. Like [`signer_expiry`], it checks nothing.
+pub fn expiry(bytes: &[u8]) -> Result<Option<Expiry>, SignedFileError> {
+    decode(bytes)?
+        .first()
+        .map(|document| signer_expiry(&document.signed_document))
+        .transpose()
+        .map_err(SignedFileError::from)
 }
 
 #[cfg(test)]
@@ -53,6 +69,11 @@ mod tests {
             },
         ];
         assert_eq!(decode(&encode(documents.clone())).unwrap(), documents);
+    }
+
+    #[test]
+    fn a_file_naming_no_connectors_never_ends() {
+        assert_eq!(expiry(&encode(Vec::new())).unwrap(), None);
     }
 
     #[test]

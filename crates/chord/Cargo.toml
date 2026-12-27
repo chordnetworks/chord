@@ -14,6 +14,8 @@ path = "src/main.rs"
 chord-ca.workspace = true
 chord-common.workspace = true
 chord-connector.workspace = true
+chord-identity.workspace = true
+chord-proto.workspace = true
 chord-relay.workspace = true
 anyhow.workspace = true
 boring.workspace = true
@@ -23,9 +25,6 @@ serde.workspace = true
 tokio.workspace = true
 toml.workspace = true
 uuid.workspace = true
-
-[dev-dependencies]
-chord-proto.workspace = true
 
 [lints]
 workspace = true

@@ -44,7 +44,7 @@ pub mod v1 {
 pub use configuration::{ConfigurationError, ConnectorConfiguration, RenewalOverrides};
 pub use document::{
     DocumentError, DocumentSigner, DocumentVerifier, SCHEMA_VERSION, SignedDocument, SigningError,
-    VerifiedDocument,
+    VerifiedDocument, signer_expiry,
 };
 
 #[cfg(test)]
