@@ -86,6 +86,9 @@ pub enum ProtocolError {
 
     #[error("CONNECT-IP request rejected: {reason}")]
     RejectedRequest { reason: String },
+
+    #[error("the relay does not know this connector (it answered 403)")]
+    UnknownConnector,
 }
 
 /// A failure of the underlying QUIC/HTTP/3 transport or the local network
@@ -110,6 +113,12 @@ pub enum TransportError {
 
     #[error("relay answered {status} to {request}")]
     UnexpectedStatus { request: String, status: u16 },
+
+    /// The relay holds no document for this connector. Told apart from the
+    /// other refusals because it is what a connector that was only just added
+    /// may hear, for the moment until the relay is told of it.
+    #[error("the relay does not know this connector (it answered 403)")]
+    UnknownConnector,
 
     #[error("connection closed by peer")]
     ConnectionClosed,

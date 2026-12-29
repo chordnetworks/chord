@@ -1,0 +1,33 @@
+name: Something broke or confused me
+description: Chord did the wrong thing, or the docs lost you
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What you ran, what you expected, and what you saw instead. Paste the output if you can.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: What does `chord version` say?
+  - type: dropdown
+    id: who-runs-it
+    attributes:
+      label: Who runs your Chord server?
+      options:
+        - I host it myself
+        - I use Chord Cloud
+        - I was trying it with Docker
+        - Not sure
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: >
+        On the machine, `sudo journalctl -u chord-connector -n 50`. Logs show
+        your machines' addresses, so remove anything you would rather not share.
+        Never paste a token, a `.join` file or a private key.
+      render: text

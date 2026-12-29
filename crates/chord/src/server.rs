@@ -38,19 +38,19 @@
 //! a person wrote stays as it was.
 //!
 //! `add --ssh <destination>` does the connector's side too, over the
-//! person's own `ssh` (see `ssh.rs`): it joins it on that machine from the
-//! file held in memory, so the file is written on neither, and makes it a
-//! service. The destination is kept on the connector's entry, so `allow`
+//! person's own `ssh`, by the steps `chord connector join --ssh` takes (see
+//! `over_ssh.rs` in `chord-connector`): it installs `chord` there if it is
+//! missing, joins it from the file held in memory, so the file is left on
+//! neither machine, and makes it a service. The destination is kept on the connector's entry, so `allow`
 //! and `port` then put each new signed file in place there themselves and
 //! restart the connector, and `renew` its new certificate; a connector
 //! without one is still told what to copy.
 
 use std::ffi::OsString;
 use std::fmt::Write as _;
-use std::io::Write as _;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 use anyhow::{Context, Result, anyhow, bail};
 use boring::x509::X509;
@@ -63,6 +63,8 @@ use chord_common::{
 };
 use chord_connector::config::DEFAULT_IDENTITY_DIR;
 use chord_connector::join::Joining;
+use chord_connector::over_ssh::{self, Ask, CONNECT_WAIT, SERVICE, Wait};
+use chord_connector::ssh::{Remote, shell_word};
 use chord_identity::Expiry;
 use chord_identity::expiry::WARNING_WINDOW;
 use clap::{Args, Parser, Subcommand};
@@ -70,7 +72,6 @@ use ipnet::Ipv4Net;
 use serde::Deserialize;
 use uuid::Uuid;
 
-use crate::ssh::{Remote, SERVICE, SERVICE_UNIT_PATH, service_unit, shell_word};
 use crate::status::{Expiries, authority_line};
 
 /// Beside the connector's default identity directory, `/var/lib/chord/identity`.
@@ -90,23 +91,6 @@ pub const SIGNED_FILE: &str = "permissions.signed";
 /// Where each connector's certificate is kept, and where `add` writes the
 /// file it joins with, inside the server's folder.
 const CONNECTORS_DIR: &str = "connectors";
-
-/// What the connector logs once its tunnel is up, in `chord-connector`'s
-/// `node.rs`: the line a person waits for in its log.
-const TUNNEL_UP: &str = "forwarding packets";
-
-/// How long `add --ssh` waits for a connector to connect, and how often it
-/// looks.
-#[derive(Debug, Clone, Copy)]
-struct Wait {
-    tries: u32,
-    every: Duration,
-}
-
-const CONNECT_WAIT: Wait = Wait {
-    tries: 30,
-    every: Duration::from_secs(2),
-};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -138,20 +122,29 @@ enum Action {
     /// Start the relay from the folder `init` set up.
     Run,
 
-    /// Add a connector: an identity, an address, a block in
-    /// permissions.toml, and the file signed again. It says what to copy to
-    /// the connector's machine and what to run there.
+    /// Add a connector; with --ssh, set it up on its machine too
+    ///
+    ///   sudo chord server add web-1 --ssh ubuntu@web-1
+    ///
+    /// Without --ssh, it says which file to copy to the connector's machine
+    /// and what to run there. Either way the connector gets an identity and
+    /// an address, is added to permissions.toml, and the file is signed
+    /// again.
+    #[command(verbatim_doc_comment)]
     Add {
         /// What to call the connector, such as web-1. Permissions name it.
         name: String,
-        /// What you give ssh to reach the connector's machine, such as web-1
-        /// or admin@192.0.2.20. Chord then joins it there and makes it a
-        /// service, over your own ssh, and later puts each new signed file
-        /// in place there. The machine needs chord installed already.
+        /// Set up the connector on its machine too. Give what you give ssh
+        /// to reach it, such as ubuntu@web-1. Chord installs itself there if
+        /// it is missing, joins, and starts the connector as a service that
+        /// comes back after a reboot. It uses your own ssh and says what it
+        /// will do before it does it. Later changes to permissions.toml then
+        /// reach the machine the same way. The machine needs Linux with
+        /// systemd.
         #[arg(long, value_name = "DESTINATION")]
         ssh: Option<String>,
         /// With --ssh: do not ask before changing the machine.
-        #[arg(long, requires = "ssh")]
+        #[arg(short, long, requires = "ssh")]
         yes: bool,
     },
 
@@ -284,11 +277,7 @@ pub async fn run(args: Vec<OsString>) -> Result<()> {
             yes,
         } => {
             let remote = Remote::new(&destination);
-            let asked = if yes {
-                None
-            } else {
-                Some(confirmed as fn() -> Result<bool>)
-            };
+            let asked: Option<Ask> = (!yes).then_some(over_ssh::confirmed);
             print!(
                 "{}",
                 add_over_ssh(&command.dir, &name, &remote, asked, CONNECT_WAIT)?
@@ -342,7 +331,7 @@ pub fn init(dir: &Path, address: &str) -> Result<String> {
         bail!(
             "{} is already set up to host Chord, so nothing was changed. Start the relay with: {}",
             dir.display(),
-            with_dir("chord server run", dir)
+            to_start_the_relay(dir)
         );
     }
     // Checked before anything is written, so a mistyped address leaves no
@@ -402,7 +391,7 @@ pub fn init(dir: &Path, address: &str) -> Result<String> {
          Start the relay with:\n  \
          {run}\n",
         dir = dir.display(),
-        run = with_dir("chord server run", dir),
+        run = to_start_the_relay(dir),
     ))
 }
 
@@ -443,7 +432,7 @@ pub fn add(dir: &Path, name: &str) -> Result<String> {
          Everything {name} needs to join is in this one file. It holds {name}'s private key, so copy it to {name} only by a way you trust:\n  \
          {file}\n\
          \n\
-         The relay admits {name} as soon as the file is signed, so there is nothing to restart. On {name}, wherever you copied the file to:\n  \
+         The relay admits {name} within a couple of seconds, so there is nothing to restart. On {name}, wherever you copied the file to:\n  \
          sudo chord connector join {name}.join\n\
          \n\
          Once {name} has joined, delete the file on both machines.\n\
@@ -534,51 +523,38 @@ fn new_connector(dir: &Path, name: &str, ssh: Option<&str>) -> Result<NewConnect
 /// the person who asked. `ask`, when given, asks before the machine is
 /// changed.
 ///
-/// Its join file is held in memory and streamed to `join` on the machine,
-/// so it is written on neither. Until the machine has joined and started
-/// the service, a failure puts the permissions file and the signed file
-/// back as they were, so the same command can be run again.
+/// Its join file is held in memory here, and is a temporary file on the
+/// machine only until `join` has read it. Until the machine has joined and
+/// started the service, a failure puts the permissions file and the signed
+/// file back as they were, so the same command can be run again.
 fn add_over_ssh(
     dir: &Path,
     name: &str,
     remote: &Remote,
-    ask: Option<fn() -> Result<bool>>,
+    ask: Option<Ask>,
     wait: Wait,
 ) -> Result<String> {
     let destination = remote.destination();
     let again = with_dir(&format!("chord server add {name} --ssh {destination}"), dir);
     let new = new_connector(dir, name, Some(destination))?;
 
-    let installed = remote
-        .run("check chord is installed", "chord version")
-        .and_then(|_| remote.run("find chord", "command -v chord"));
-    let chord = match installed {
-        Ok(path) if !path.trim().is_empty() => path.trim().to_owned(),
-        failed => {
-            let why = failed
-                .err()
-                .map(|error| format!("{error:#}\n"))
-                .unwrap_or_default();
-            bail!(
-                "{why}chord must be installed on {destination} before {name} can join there, so nothing was changed. Install it there as the quickstart says, then run {again}"
-            );
-        }
-    };
-
-    println!("{}", what_will_happen(destination, name));
-    if let Some(ask) = ask
-        && !ask()?
-    {
+    let Some(chord) = over_ssh::prepare(remote, name, ask)? else {
         return Ok("Nothing was changed.\n".to_owned());
-    }
+    };
 
     let before = Before::of(dir)?;
     replace(&dir.join(SIGNED_FILE), &new.signed)?;
     replace(&dir.join(PERMISSIONS_FILE), new.text.as_bytes())?;
 
     let sent = remote.upload(&[
-        ("the join file", new.joining.to_text().as_bytes()),
-        ("the service's unit", service_unit(&chord).as_bytes()),
+        (
+            over_ssh::SERVICE_FILE,
+            over_ssh::service_unit(&chord).as_bytes(),
+        ),
+        (
+            "the join file, to be deleted once it has joined",
+            new.joining.to_text().as_bytes(),
+        ),
     ]);
     let files = match sent {
         Ok(files) => files,
@@ -592,16 +568,13 @@ fn add_over_ssh(
     };
     // `join -` reads the file on standard input, so it does not tell the
     // person to delete a file this same command removes.
-    let script = format!(
-        "{chord} connector join - --no-start < \"$1\" \
-         && install -m 644 \"$2\" {SERVICE_UNIT_PATH} \
-         && systemctl daemon-reload \
-         && systemctl enable --now {SERVICE}",
-        chord = shell_word(&chord),
+    let join = format!(
+        "{} connector join - --no-start < \"$2\"",
+        shell_word(&chord)
     );
     if let Err(error) = remote.as_root(
-        &format!("join as {name}, and start it as the {SERVICE} service"),
-        &script,
+        &over_ssh::joining_step(name),
+        &over_ssh::join_and_start(&join),
         &files,
     ) {
         return Err(before.put_back(
@@ -615,46 +588,19 @@ fn add_over_ssh(
 
     keep_certificate(dir, name, &new.joining)
         .with_context(|| format!("{name} has joined, but its certificate could not be kept"))?;
-    let connected = if has_connected(remote, wait) {
-        format!("{name} is connected.\n")
-    } else {
-        format!(
-            "{name} is set up and started, but has not connected yet. On {destination}: journalctl -u {SERVICE}\n"
-        )
-    };
+    let connected = over_ssh::connected_or_not(remote, name, wait);
     Ok(format!(
-        "{added}\
+        "\n\
+         {added}\
          \n\
-         {name} has joined on {destination}, and runs there as the {SERVICE} service, which starts it again on every boot. Nothing was left on either machine to delete.\n\
+         {runs}\
          \n\
          {reaches_nothing}\
          \n\
          {connected}",
         added = added_words(&new),
+        runs = over_ssh::runs_as_a_service(remote, name),
         reaches_nothing = reaches_nothing(name),
-    ))
-}
-
-/// What `add --ssh` says it will do on the machine, before asking.
-fn what_will_happen(destination: &str, name: &str) -> String {
-    format!(
-        "On {destination}, {name} will join and the {SERVICE} service will be installed, to start {name} now and on every boot. Its private key goes over ssh into a file only you can read there, which is removed again in the same command. sudo may ask for your password; twice if your login cannot read the machine's journal."
-    )
-}
-
-/// "Continue? [y/N]", answered at the terminal.
-fn confirmed() -> Result<bool> {
-    print!("Continue? [y/N] ");
-    std::io::stdout()
-        .flush()
-        .context("ask whether to continue")?;
-    let mut answer = String::new();
-    std::io::stdin()
-        .read_line(&mut answer)
-        .context("read the answer")?;
-    Ok(matches!(
-        answer.trim().to_ascii_lowercase().as_str(),
-        "y" | "yes"
     ))
 }
 
@@ -690,65 +636,6 @@ impl Before {
             ),
         }
     }
-}
-
-/// Whether the connector on the machine `remote` reaches logs its tunnel up
-/// within `wait`. A question failing counts as not yet: the person is told
-/// how to look, and nothing is undone.
-///
-/// The log is read as the login first. A login that may not read the
-/// system's log is told so by `journalctl`, and then the whole wait runs on
-/// the machine under one `sudo`, so it asks for a password once.
-fn has_connected(remote: &Remote, wait: Wait) -> bool {
-    println!("{}: wait for it to connect…", remote.destination());
-    let is_active = format!("systemctl is-active {SERVICE}");
-    // Its notices about what it may not read go to standard error, and a
-    // refusal must not end the wait as a failed step would.
-    let log = format!("journalctl -u {SERVICE} -o cat --since -5min 2>&1; true");
-    for attempt in 0..wait.tries {
-        if attempt > 0 {
-            std::thread::sleep(wait.every);
-        }
-        let Ok(read) = remote.ask("read its log", &log) else {
-            continue;
-        };
-        if needs_root_to_read(&read) {
-            return has_connected_as_root(remote, wait);
-        }
-        let running = remote
-            .ask("is it running", &is_active)
-            .is_ok_and(|said| said.trim() == "active");
-        if running && read.contains(TUNNEL_UP) {
-            return true;
-        }
-    }
-    false
-}
-
-/// What `journalctl` says when the login may not read the system's log.
-fn needs_root_to_read(log: &str) -> bool {
-    [
-        "insufficient permissions",
-        "No journal files",
-        "not seeing messages from other users",
-    ]
-    .iter()
-    .any(|notice| log.contains(notice))
-}
-
-/// [`has_connected`]'s wait, run on the machine as root in one command.
-fn has_connected_as_root(remote: &Remote, wait: Wait) -> bool {
-    let script = format!(
-        "i=0; while [ \"$i\" -lt {tries} ]; do \
-         journalctl -u {SERVICE} -o cat --since -5min | grep -q -F {line} && exit 0; \
-         i=$((i + 1)); sleep {every}; done; exit 1",
-        tries = wait.tries,
-        line = shell_word(TUNNEL_UP),
-        every = wait.every.as_secs(),
-    );
-    remote
-        .as_root("read its log as root, until it connects", &script, &[])
-        .is_ok()
 }
 
 /// Where `add` writes the one file a connector joins with.
@@ -1116,7 +1003,7 @@ fn extend(
         let _ = writeln!(
             said,
             "the relay has a new certificate; stop `{run}` and start it again",
-            run = with_dir("chord server run", dir)
+            run = to_start_the_relay(dir)
         );
     }
 
@@ -1255,7 +1142,7 @@ fn deliver(
             )
         });
     match put {
-        Ok(_) => Delivery::InPlace,
+        Ok(()) => Delivery::InPlace,
         Err(error) => Delivery::Failed(format!("{error:#}")),
     }
 }
@@ -1804,11 +1691,18 @@ fn not_set_up(dir: &Path) -> anyhow::Error {
     )
 }
 
-/// `command`, with `--dir` when the folder is not the default, so it can be
-/// copied as it is printed.
+/// The command that starts the relay from `dir`. It needs root even in a
+/// folder of the person's own, because the relay listens on port 443.
+fn to_start_the_relay(dir: &Path) -> String {
+    let run = with_dir("chord server run", dir);
+    format!("sudo {}", run.trim_start_matches("sudo "))
+}
+
+/// `command` as it must be typed for `dir`, so it can be copied as it is
+/// printed: the default folder is root's, and any other needs `--dir`.
 pub fn with_dir(command: &str, dir: &Path) -> String {
     if dir == Path::new(DEFAULT_DIR) {
-        command.to_owned()
+        format!("sudo {command}")
     } else {
         format!("{command} --dir {}", dir.display())
     }
@@ -1879,8 +1773,10 @@ mod tests {
     use chord_ca::permissions::Compiled;
     use chord_relay::config::RelayConfig;
 
+    use std::time::Duration;
+
     use super::*;
-    use crate::ssh::stand_in::{Call, StandIn, UPLOADS};
+    use crate::stand_in::{Call, StandIn, UPLOADS};
 
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("chord-server-{name}-{}", std::process::id()));
@@ -1972,6 +1868,24 @@ mod tests {
     }
 
     #[test]
+    fn a_printed_command_works_as_it_is_typed() {
+        let (roots, own) = (Path::new(DEFAULT_DIR), Path::new("/home/ana/chord"));
+        assert_eq!(
+            with_dir("chord server renew", roots),
+            "sudo chord server renew"
+        );
+        assert_eq!(
+            with_dir("chord server renew", own),
+            "chord server renew --dir /home/ana/chord"
+        );
+        assert_eq!(to_start_the_relay(roots), "sudo chord server run");
+        assert_eq!(
+            to_start_the_relay(own),
+            "sudo chord server run --dir /home/ana/chord"
+        );
+    }
+
+    #[test]
     fn a_second_init_changes_nothing() {
         let dir = scratch("twice");
         init(&dir, "192.0.2.10").unwrap();
@@ -2026,18 +1940,6 @@ mod tests {
         let loaded = relay.config.load().unwrap();
         assert!(loaded.signed_file.is_some());
         assert!(loaded.control.is_none());
-    }
-
-    #[test]
-    fn a_command_names_the_folder_only_when_it_is_not_the_default() {
-        assert_eq!(
-            with_dir("chord server run", Path::new(DEFAULT_DIR)),
-            "chord server run"
-        );
-        assert_eq!(
-            with_dir("chord server run", Path::new("/srv/chord")),
-            "chord server run --dir /srv/chord"
-        );
     }
 
     #[test]
@@ -2242,7 +2144,7 @@ protocol = "icmp""#,
         assert!(said.contains("private key"), "{said}");
         assert!(said.contains("delete the file on both machines"), "{said}");
         assert!(
-            said.contains("The relay admits web-1 as soon as the file is signed"),
+            said.contains("The relay admits web-1 within a couple of seconds"),
             "{said}"
         );
         assert!(!said.to_lowercase().contains("restart the relay"), "{said}");
@@ -2694,8 +2596,7 @@ protocol = "icmp""#,
 
     /// How the stand-in answers as a machine with `chord` installed, whose
     /// connector is up as soon as it starts.
-    const A_MACHINE: &str = "  'chord version') echo 'chord 1.0' ;;\n  \
-         'command -v chord') echo /usr/local/bin/chord ;;\n  \
+    const A_MACHINE: &str = "  *'command -v chord'*) echo /usr/local/bin/chord ;;\n  \
          'systemctl is-active chord-connector') echo active ;;\n  \
          journalctl*) echo 'tunnel established; forwarding packets; press Ctrl-C to disconnect' ;;";
 
@@ -2744,6 +2645,10 @@ protocol = "icmp""#,
 
         let calls = ssh.calls();
         let sent = String::from_utf8(calls[2].stdin.clone().unwrap()).unwrap();
+        assert_eq!(
+            calls[1].stdin.as_deref(),
+            Some(over_ssh::service_unit("/usr/local/bin/chord").as_bytes())
+        );
         let joining = Joining::from_text(&sent).unwrap();
         assert_eq!(joining.name, "web-1");
         assert_eq!(joining.check().unwrap(), connector(&compiled, "web-1").id);
@@ -2752,7 +2657,7 @@ protocol = "icmp""#,
             joining.certificate_pem
         );
 
-        assert!(said.starts_with("web-1 is added"), "{said}");
+        assert!(said.starts_with("\nweb-1 is added"), "{said}");
         assert!(said.ends_with("web-1 is connected.\n"), "{said}");
     }
 
@@ -2765,42 +2670,19 @@ protocol = "icmp""#,
         add_through(&dir, &ssh, "web-1", QUICK).unwrap();
 
         let calls = ssh.calls();
-        let shapes: Vec<(&str, &str)> = calls[..5]
-            .iter()
-            .map(|call| (call.terminal.as_str(), call.command.as_str()))
-            .collect();
-        assert_eq!(
-            shapes[..4],
-            [
-                ("-T", "chord version"),
-                ("-T", "command -v chord"),
-                ("-T", UPLOAD),
-                ("-T", UPLOAD),
-            ]
-        );
-        assert_eq!(
-            calls[3].stdin.as_deref(),
-            Some(service_unit("/usr/local/bin/chord").as_bytes())
-        );
-
-        let root = &calls[4];
+        let root = &calls[3];
         assert_eq!(root.terminal, "-t");
         assert!(
-            root.command
-                .starts_with("sh -c 'script=$1; shift; sudo sh -c"),
-            "{}",
-            root.command
-        );
-        assert!(
-            root.command.ends_with(" '/tmp/tmp.2' '/tmp/tmp.3'"),
+            root.command.ends_with(" '/tmp/tmp.1' '/tmp/tmp.2'"),
             "{}",
             root.command
         );
         let work = [
-            "connector join - --no-start < \"$1\"",
-            "install -m 644 \"$2\" /etc/systemd/system/chord-connector.service",
+            "connector join - --no-start < \"$2\"",
+            "install -m 644 \"$1\" /etc/systemd/system/chord-connector.service",
             "systemctl daemon-reload",
-            "systemctl enable --now chord-connector",
+            "systemctl enable chord-connector",
+            "systemctl restart chord-connector",
         ];
         let at: Vec<usize> = work
             .iter()
@@ -2810,28 +2692,47 @@ protocol = "icmp""#,
         assert_eq!(on_the_terminal(&ssh).len(), 1, "sudo asks once");
     }
 
+    /// A stand-in for a blank machine, where the install either works, so
+    /// `chord` is found the second time it is looked for, or fails.
+    fn blank_machine(scratch_name: &str, install_works: bool) -> StandIn {
+        let install = if install_works {
+            ""
+        } else {
+            "  *install.sh*) exit 1 ;;\n"
+        };
+        stand_in(
+            scratch_name,
+            &format!(
+                "{install}  *'command -v chord'*) [ \"$(seen 'command -v chord')\" -eq 1 ] || echo /usr/local/bin/chord ;;"
+            ),
+        )
+    }
+
     #[test]
-    fn a_machine_without_chord_changes_nothing() {
-        let dir = with_connectors("ssh-no-chord", &[]);
+    fn a_blank_machine_gets_chord_first_then_joins() {
+        let dir = with_connectors("ssh-blank", &[]);
+        let ssh = blank_machine("ssh-blank-stand-in", true);
+        let said = add_through(&dir, &ssh, "web-1", QUICK).unwrap();
+        assert!(said.ends_with("web-1 is connected.\n"), "{said}");
+
+        let terminal = on_the_terminal(&ssh);
+        assert_eq!(terminal.len(), 2, "the install, then the join");
+        assert!(terminal[0].command.contains("/install.sh"));
+        assert!(terminal[1].command.contains("connector join - --no-start"));
+    }
+
+    #[test]
+    fn a_failed_install_changes_nothing() {
+        let dir = with_connectors("ssh-no-install", &[]);
         let before = files_in(&dir);
-        let ssh = stand_in(
-            "ssh-no-chord-stand-in",
-            "  'chord version') echo 'sh: chord: not found'; exit 127 ;;",
-        );
+        let ssh = blank_machine("ssh-no-install-stand-in", false);
         let error = add_through(&dir, &ssh, "web-1", QUICK)
             .unwrap_err()
             .to_string();
-        assert!(error.contains("check chord is installed failed"), "{error}");
-        assert!(
-            error.contains("chord must be installed on web-1 before web-1 can join there"),
-            "{error}"
-        );
-        assert!(
-            error.contains("chord server add web-1 --ssh web-1"),
-            "{error}"
-        );
+        assert!(error.contains("web-1: install chord failed"), "{error}");
+        assert!(error.contains("Nothing was changed."), "{error}");
         assert_eq!(files_in(&dir), before);
-        assert_eq!(ssh.commands(), ["chord version"]);
+        assert_eq!(ssh.calls().len(), 2, "nothing after the failed step");
     }
 
     #[test]
@@ -2846,19 +2747,16 @@ protocol = "icmp""#,
             .unwrap_err()
             .to_string();
         assert!(
-            error.contains(
-                "web-1: join as web-1, and start it as the chord-connector service failed"
-            ),
+            error.contains("web-1: join as web-1, and start it as a service failed"),
             "{error}"
         );
-        assert!(error.contains("already joined as db-1"), "{error}");
         assert!(
             error.contains("What was sent to web-1 for it was removed again."),
             "{error}"
         );
         assert!(error.contains("are as they were before"), "{error}");
         assert_eq!(files_in(&dir), before);
-        assert_eq!(ssh.calls().len(), 5, "nothing after the failed step");
+        assert_eq!(ssh.calls().len(), 4, "nothing after the failed step");
     }
 
     #[test]
@@ -2872,10 +2770,10 @@ protocol = "icmp""#,
         let error = add_through(&dir, &ssh, "web-1", QUICK)
             .unwrap_err()
             .to_string();
-        assert!(error.contains("send the service's unit failed"), "{error}");
+        assert!(error.contains("send the join file"), "{error}");
         assert!(error.contains("Nothing was changed on web-1"), "{error}");
         assert_eq!(files_in(&dir), before);
-        assert_eq!(ssh.commands().last().unwrap(), "rm -f '/tmp/tmp.2'");
+        assert_eq!(ssh.commands().last().unwrap(), "rm -f '/tmp/tmp.1'");
         assert_eq!(on_the_terminal(&ssh), []);
     }
 
@@ -2884,7 +2782,7 @@ protocol = "icmp""#,
         let dir = with_connectors("ssh-wait", &[]);
         let ssh = stand_in(
             "ssh-wait-stand-in",
-            "  journalctl*) [ \"$(seen journalctl)\" -ge 2 ] && echo 'forwarding packets' ;;",
+            "  journalctl*) [ \"$(seen journalctl)\" -ge 2 ] && echo 'forwarding packets' || echo 'reaching the relay' ;;",
         );
         let said = add_through(&dir, &ssh, "web-1", QUICK).unwrap();
         assert!(said.ends_with("web-1 is connected.\n"), "{said}");
@@ -2937,7 +2835,7 @@ protocol = "icmp""#,
         let said = add_through(&dir, &ssh, "web-1", QUICK).unwrap();
         assert!(
             said.ends_with(
-                "web-1 is set up and started, but has not connected yet. On web-1: journalctl -u chord-connector\n"
+                "web-1 is set up and started, but has not connected yet. To see why: ssh -t web-1 sudo journalctl -u chord-connector\n"
             ),
             "{said}"
         );
@@ -3169,7 +3067,7 @@ protocol = "icmp""#,
 
         assert!(
             said.contains(&format!(
-                "the relay has a new certificate; stop `chord server run --dir {}` and start it again\n",
+                "the relay has a new certificate; stop `sudo chord server run --dir {}` and start it again\n",
                 dir.display()
             )),
             "{said}"
@@ -3293,7 +3191,10 @@ protocol = "icmp""#,
         );
         let reach = |destination: &str| Remote::with_program(destination, &ssh.program);
         let said = renew(&dir, &reach).unwrap();
-        assert!(said.contains("it broke"), "{said}");
+        assert!(
+            said.contains("web-1: put it in place and restart web-1 failed"),
+            "{said}"
+        );
         assert!(
             said.contains(
                 "web-1: its certificate is still the old one here, so run chord server renew"
@@ -3316,19 +3217,5 @@ protocol = "icmp""#,
             "{refusal}"
         );
         assert_eq!(files_in(&dir), before);
-    }
-
-    /// The waiting for its log can need a second `sudo`, so the sentence
-    /// before asking does not promise one.
-    #[test]
-    fn the_sentence_before_asking_says_sudo_may_ask_twice() {
-        let said = what_will_happen("web-1", "web-1");
-        assert!(
-            said.ends_with(
-                "sudo may ask for your password; twice if your login cannot read the machine's journal."
-            ),
-            "{said}"
-        );
-        assert!(!said.contains("at most once"), "{said}");
     }
 }

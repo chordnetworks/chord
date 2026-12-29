@@ -208,7 +208,7 @@ impl ConfigurationKeeper {
     /// again.
     fn restore(&mut self) {
         let Some(saved) = self.state.load_document() else {
-            info!("no saved configuration; waiting for the control plane");
+            info!("no saved configuration yet");
             return;
         };
         match self.judge(&saved) {
@@ -225,7 +225,7 @@ impl ConfigurationKeeper {
                 }
                 info!(
                     generation = document.generation,
-                    "running on the saved configuration until the control plane says otherwise"
+                    "starting from the saved configuration"
                 );
                 self.switch_to(document, new_verifier);
             }

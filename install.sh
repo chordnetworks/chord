@@ -3,11 +3,14 @@
 #
 #   curl -fsSL https://raw.githubusercontent.com/chordnetworks/chord/main/install.sh | sh
 #
+# It works on Linux, and on a Mac, which runs no connector itself but sets
+# them up on Linux machines over SSH.
+#
 # It is short so you can read it before you run it. It works out this
-# machine's processor, downloads chord and the release's checksum file as
-# you, checks one against the other, and only then asks for sudo, to move
-# chord into place in one rename. A failure anywhere leaves the chord you
-# had, if any, as it was. CHORD_VERSION=0.1.0 before sh installs that
+# machine's system and processor, downloads chord and the release's checksum
+# file as you, checks one against the other, and only then asks for sudo, to
+# move chord into place in one rename. A failure anywhere leaves the chord
+# you had, if any, as it was. CHORD_VERSION=0.1.0 before sh installs that
 # release instead of the latest. The releases are at
 # https://github.com/chordnetworks/chord/releases.
 
@@ -24,7 +27,14 @@ refuse() {
 downloads=${CHORD_DOWNLOADS:-https://github.com/chordnetworks/chord/releases/download}
 
 os=$(uname -s)
-[ "$os" = Linux ] || refuse "Chord runs only on Linux; this is $os. Nothing was changed."
+case $os in
+Linux) system=linux ;;
+Darwin)
+	os=macOS
+	system=macos
+	;;
+*) refuse "Chord is built for Linux and macOS only; this is $os. Nothing was changed." ;;
+esac
 
 machine=$(uname -m)
 case $machine in
@@ -40,8 +50,14 @@ elif command -v wget >/dev/null 2>&1; then
 else
 	refuse "downloading needs curl or wget, and this machine has neither. Nothing was changed."
 fi
-command -v sha256sum >/dev/null 2>&1 ||
-	refuse "checking the download needs sha256sum, which this machine lacks. Nothing was changed."
+# A Mac has shasum in place of sha256sum; both read the same file.
+if command -v sha256sum >/dev/null 2>&1; then
+	check() { sha256sum -c "$1"; }
+elif command -v shasum >/dev/null 2>&1; then
+	check() { shasum -a 256 -c "$1"; }
+else
+	refuse "checking the download needs sha256sum or shasum, and this machine has neither. Nothing was changed."
+fi
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -56,18 +72,18 @@ else
 	release="the latest release"
 	files=${downloads%/download}/latest/download
 fi
-say "this is $machine, so chord for $processor, $release"
+say "this is $os on $machine, so chord for $processor, $release"
 
-program=chord_linux_$processor
+program=chord_${system}_$processor
 fetch "$files/$program" "$work/$program" ||
 	refuse "cannot download $files/$program. Nothing was changed."
 fetch "$files/SHA256SUMS" "$work/SHA256SUMS" ||
 	refuse "cannot download $files/SHA256SUMS. Nothing was changed."
 
-# The checksum file covers both processors; only this one's was downloaded.
+# The checksum file covers every program; only this machine's was downloaded.
 grep " $program\$" "$work/SHA256SUMS" >"$work/this" ||
 	refuse "$files/SHA256SUMS names no $program. Nothing was changed."
-(cd "$work" && sha256sum -c this >/dev/null 2>&1) ||
+(cd "$work" && check this >/dev/null 2>&1) ||
 	refuse "the download does not match its checksum, so it was not installed. Nothing was changed."
 say "checksum matched"
 
@@ -103,7 +119,13 @@ if [ -n "$old" ]; then
 fi
 say "$new is in $target/chord"
 echo
-echo "Next, to host Chord yourself:"
-echo "  sudo chord server init --address <name your connectors will dial>"
-echo "Or, to put this machine on Chord as a connector:"
-echo "  sudo chord connector join <the file or token you were given>"
+echo "Next, to put a machine you can SSH to on Chord, as a connector:"
+echo "  chord connector join <token> --ssh user@machine"
+# A connector runs on Linux only, and a Chord server belongs on a machine
+# that stays on, so a Mac is offered neither.
+if [ "$system" = linux ]; then
+	echo "Or this machine:"
+	echo "  sudo chord connector join <the file or token you were given>"
+	echo "Or, to host Chord yourself:"
+	echo "  sudo chord server init --address <name your connectors will dial>"
+fi

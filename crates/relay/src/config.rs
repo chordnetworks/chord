@@ -57,8 +57,8 @@ pub struct RelayConfig {
     control_url: Option<HttpsUrl>,
 
     /// A file `chord ca sign` wrote, to run from instead of a control plane.
-    /// It is read once, at start; every document in it must verify under
-    /// `--ca`, or the relay does not start.
+    /// Every document in it must verify under `--ca`, or the relay does not
+    /// start. A new file put in its place is taken without a restart.
     #[arg(long, env = "CHORD_RELAY_CONFIGURATION")]
     configuration: Option<PathBuf>,
 
@@ -195,8 +195,8 @@ pub struct LoadedRelayConfig {
     /// signed file, or where something else tells it, as tests do through
     /// [`RelayServer::held_documents`](crate::RelayServer::held_documents).
     pub control: Option<ControlSettings>,
-    /// The file `chord ca sign` wrote, read once at start, when the relay
-    /// runs with no control plane.
+    /// The file `chord ca sign` wrote, when the relay runs with no control
+    /// plane.
     pub signed_file: Option<SignedFileSettings>,
 }
 

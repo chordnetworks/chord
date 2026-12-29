@@ -15,6 +15,7 @@ use std::collections::VecDeque;
 use std::time::Duration;
 
 use bytes::Bytes;
+use chord_common::error::ProtocolError;
 use chord_common::protocol::{self, AdvertisedRoute, AssignedAddress, Capsule, CapsuleDecoder};
 use chord_common::{IpPacket, IpTunnel, OverlayAddress, Route, TransportError};
 use futures::SinkExt;
@@ -146,7 +147,10 @@ impl ConnectIpTunnel {
                         .iter()
                         .map(|header| (header.name(), header.value())),
                 )
-                .map_err(|error| TransportError::Http(error.to_string()))?;
+                .map_err(|error| match error {
+                    ProtocolError::UnknownConnector => TransportError::UnknownConnector,
+                    other => TransportError::Http(other.to_string()),
+                })?;
                 break;
             }
         }

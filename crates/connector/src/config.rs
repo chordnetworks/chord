@@ -67,16 +67,34 @@ impl std::str::FromStr for ConnectorMode {
 /// `chord connector join`'s flags.
 #[derive(Debug, Args)]
 pub struct JoinArgs {
-    /// The file `chord server add` wrote for this connector, such as
-    /// `web-1.join`, or `-` to read it from standard input, or the token the
-    /// Console shows. A token may come from the environment instead, which
-    /// keeps it out of a process listing.
+    /// The token the Console shows for this connector; or, from someone's
+    /// own Chord server, the file `chord server add` wrote, such as
+    /// web-1.join, or - to read that file from standard input. A token may
+    /// come from the environment instead, which keeps it out of a process
+    /// listing.
     #[arg(
         value_name = "FILE_OR_TOKEN",
         env = "CHORD_JOIN_TOKEN",
         hide_env_values = true
     )]
     pub file_or_token: String,
+
+    /// Set up the connector on another machine, from where you sit. Give
+    /// what you give ssh to reach it, such as ubuntu@web-1. Chord installs
+    /// itself there if it is missing, joins with the token, and starts the
+    /// connector as a service that comes back after a reboot. It uses your
+    /// own ssh and says what it will do before it does it. The machine needs
+    /// Linux with systemd.
+    #[arg(
+        long,
+        value_name = "DESTINATION",
+        conflicts_with_all = ["identity_dir", "interface", "identity_secret", "no_start"]
+    )]
+    pub ssh: Option<String>,
+
+    /// With --ssh: do not ask before changing the machine.
+    #[arg(short, long, requires = "ssh")]
+    pub yes: bool,
 
     /// Directory to keep this connector's identity in.
     #[arg(long, env = "CHORD_IDENTITY_DIR", default_value = DEFAULT_IDENTITY_DIR)]
@@ -279,12 +297,16 @@ pub struct UninstallConfig {
 }
 
 impl AgentConfig {
+    /// The mode `run` is to run in: the flag, or else what `join` kept.
+    pub fn mode(&self) -> ConnectorMode {
+        self.mode
+            .or_else(|| saved_mode(&self.identity_dir))
+            .unwrap_or_default()
+    }
+
     /// Validates the flags `run` was given.
     pub fn resolve(self) -> Result<ResolvedAgentConfig, ConfigError> {
-        let mode = self
-            .mode
-            .or_else(|| saved_mode(&self.identity_dir))
-            .unwrap_or_default();
+        let mode = self.mode();
 
         // clap allows at most one of the two. Each source says whom to
         // trust when `--ca` does not.

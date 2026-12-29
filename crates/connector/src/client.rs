@@ -8,11 +8,13 @@
 //! that sends it commands (requests, close) and receives events (responses,
 //! shutdown) over channels.
 
-use std::net::SocketAddr;
+use std::net::{Shutdown, SocketAddr};
+use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
 use chord_common::{HttpsEndpoint, TransportError};
+use socket2::SockRef;
 use tokio::net::UdpSocket;
 use tokio_quiche::http3::driver::{
     ClientH3Event, H3Event, InboundFrame, NewClientRequest, OutboundFrameSender,
@@ -69,6 +71,7 @@ impl RelayClient {
             reason: error.to_string(),
         })?;
         let socket = bind_socket_towards(endpoint.address()).await?;
+        let dialled_from = Arc::clone(&socket.send);
 
         let mut settings = QuicSettings::default();
         settings.max_idle_timeout = Some(IDLE_TIMEOUT);
@@ -91,9 +94,12 @@ impl RelayClient {
             driver,
         ))
         .await
-        .map_err(|error| TransportError::Handshake {
-            peer: endpoint.to_string(),
-            reason: error.to_string(),
+        .map_err(|error| {
+            end_failed_attempt(&dialled_from);
+            TransportError::Handshake {
+                peer: endpoint.to_string(),
+                reason: error.to_string(),
+            }
         })?;
 
         info!(relay = %endpoint, local = %connection.local_addr(), "connected to relay");
@@ -276,7 +282,7 @@ impl RelayClient {
 /// to the relay, which is what tokio-quiche's client side expects.
 async fn bind_socket_towards(
     relay: SocketAddr,
-) -> Result<Socket<std::sync::Arc<UdpSocket>, std::sync::Arc<UdpSocket>>, TransportError> {
+) -> Result<Socket<Arc<UdpSocket>, Arc<UdpSocket>>, TransportError> {
     let local: SocketAddr = if relay.is_ipv4() {
         "0.0.0.0:0"
     } else {
@@ -295,6 +301,20 @@ async fn bind_socket_towards(
     let socket = UdpSocket::bind(local).await.map_err(bind_error)?;
     socket.connect(relay).await.map_err(bind_error)?;
     Socket::try_from(socket).map_err(bind_error)
+}
+
+/// Shuts down the socket of an attempt that failed, so that it is closed.
+///
+/// tokio-quiche hands the socket to a task of its own, which ends when it
+/// sees that nobody wants the connection any more. It looks only when
+/// something wakes it, and after a failed handshake nothing would: no timer
+/// is left and the relay sends nothing. Each failed attempt would then hold a
+/// socket for as long as the process runs. Shutting the socket down wakes the
+/// task. tokio-quiche 0.23.0 still needs this.
+fn end_failed_attempt(socket: &UdpSocket) {
+    if let Err(error) = SockRef::from(socket).shutdown(Shutdown::Both) {
+        debug!(%error, "cannot shut down a failed attempt's socket");
+    }
 }
 
 fn status_from_headers(headers: &[Header]) -> Result<u16, TransportError> {

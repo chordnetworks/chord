@@ -24,4 +24,4 @@ far as you can. A rough report is better than none.
 relay and `chord ca`. [How Chord is built](docs/public/architecture.md) says
 what each is meant to guarantee, and what it does not: for example, a relay
 reads the traffic it forwards, by design, so that is not a vulnerability. A
-problem in Chord's hosted service can be reported the same way.
+problem in Chord Cloud can be reported the same way.

@@ -2,7 +2,7 @@
 //! from its first word:
 //!
 //! ```text
-//! chord connector run | enroll <token> | uninstall
+//! chord connector join <token or file> [--ssh <destination>] | run | uninstall
 //! chord relay run
 //! chord ca init | issue connector | issue relay | sign
 //! chord server init | run | add <name> [--ssh <destination>] | allow | port
@@ -20,8 +20,14 @@
 //! machine and the program, not one role.
 
 mod server;
-mod ssh;
 mod status;
+
+// The connector's own stand-in for `ssh`, by its path: a crate's test code
+// is not part of the library another crate links.
+#[cfg(test)]
+#[allow(clippy::unwrap_used, reason = "a test that fails may stop")]
+#[path = "../../connector/src/ssh/stand_in.rs"]
+mod stand_in;
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -32,10 +38,34 @@ use chord_connector::config::DEFAULT_IDENTITY_DIR;
 use chord_connector::control::AGENT_VERSION;
 use clap::Parser;
 
+/// What the list of commands does not say: which of them a person needs.
+const TWO_MODES: &str = "\
+There are two ways to use chord:
+
+  Connector mode   puts a machine on Chord. It is the same for Chord Cloud
+                   and for a server of your own; only what you give
+                   `join` differs, a token from the Console or a file from
+                   `chord server add`.
+
+      chord connector join <token> --ssh ubuntu@web-1    a machine you can SSH to
+      sudo chord connector join <token>                  this machine, on Linux
+
+  Server mode      is only for hosting Chord yourself. If you use
+                   Chord Cloud, you never need it.
+
+      sudo chord server init --address relay.example.com
+      sudo chord server run
+      sudo chord server add web-1 --ssh ubuntu@web-1";
+
 #[derive(Debug, Parser)]
-#[command(name = "chord", version = AGENT_VERSION, about = "Chord: connectors, relays and their certificates")]
+#[command(
+    name = "chord",
+    version = AGENT_VERSION,
+    about = "Connect machines on different private networks, each reaching the others by a private address",
+    after_help = TWO_MODES
+)]
 enum Chord {
-    /// Join this machine to a Chord network, or remove it.
+    /// Put a machine on Chord, as a connector: this one, or one you can SSH to.
     #[command(disable_help_flag = true)]
     Connector {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -47,14 +77,14 @@ enum Chord {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<OsString>,
     },
-    /// Make a PKI, issue certificates from it, and sign a permissions file.
+    /// Make and issue certificates, and sign a permissions file, one step at a time.
     #[command(disable_help_flag = true)]
     Ca {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<OsString>,
     },
-    /// Set up this machine to host Chord yourself, add connectors, and run
-    /// its relay.
+    /// Host Chord yourself: set up its server on this machine, run it, add
+    /// connectors and say what each may reach.
     #[command(disable_help_flag = true)]
     Server {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]

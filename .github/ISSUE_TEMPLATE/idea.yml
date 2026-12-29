@@ -1,0 +1,15 @@
+name: I wish Chord could…
+description: An idea, or something you cannot do today
+labels: [idea]
+body:
+  - type: textarea
+    id: job
+    attributes:
+      label: What are you trying to get done?
+      description: The job, rather than the feature. For example, "back up my home server to a rented one".
+    validations:
+      required: true
+  - type: textarea
+    id: today
+    attributes:
+      label: How do you do it today?

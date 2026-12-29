@@ -29,6 +29,7 @@ use std::sync::Arc;
 
 use chord_common::{
     ConnectorId, ConnectorPolicy, IpPacket, OverlayAddress, OverlayNetwork, Route, ScopedAddress,
+    protocol,
 };
 use ipnet::Ipv4Net;
 use thiserror::Error;
@@ -61,7 +62,7 @@ impl AdmitError {
             // The connector proved who it is; this relay just has no document
             // for it. 403 rather than 401: presenting the same certificate
             // again will not help, and the agent should say so.
-            Self::Auth(AuthError::UnknownConnector(_)) => 403,
+            Self::Auth(AuthError::UnknownConnector(_)) => protocol::UNKNOWN_CONNECTOR_STATUS,
             // "somebody else has this address" means the same thing to the
             // agent whether that somebody is this relay, a session on it, or
             // another relay three hosts away, and its retry already copes.

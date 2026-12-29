@@ -34,6 +34,8 @@ use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use thiserror::Error;
+
 use super::{AtDestination, ConnectorPolicy, Coverage};
 use crate::icmp::IcmpMessage;
 use crate::ip::{OverlayAddress, OverlayNetwork};
@@ -50,24 +52,31 @@ pub const CONVERSATION_LIFETIME: Duration = Duration::from_secs(120);
 /// costs it the answers to those and nothing else.
 const MOST_CONVERSATIONS: usize = 4096;
 
-/// Why a packet was refused.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Why a packet was refused. A connector's log says it in these words, so
+/// they are for the person whose packet it was.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum Refusal {
     /// It is too short to hold the header its protocol says it has, or is a
     /// piece of a split packet placed to rewrite one.
+    #[error("the packet is malformed")]
     Malformed,
     /// Its destination is not in the connector's own network, nor a
     /// connector in another that a grant names, nor behind a connector.
+    #[error("that address is not in this network, and no permission leads to it")]
     OutsideNetwork,
     /// Nothing lets the connector reach that address at all.
+    #[error("no permission lets this machine reach that address")]
     NoBinding,
     /// It may reach that address, but not with this protocol.
+    #[error("a permission lets this machine reach that address, but not with this protocol")]
     ProtocolNotPermitted,
     /// It may reach that address with this protocol, but not on this port.
+    #[error("a permission lets this machine reach that address, but not on this port")]
     PortNotPermitted,
     /// It has the shape of an answer to a machine allowed to call, but no
     /// conversation it answers is remembered: none was opened, or the last
     /// was too long ago.
+    #[error("it looks like an answer, but nothing it answers is remembered")]
     NoConversation,
 }
 

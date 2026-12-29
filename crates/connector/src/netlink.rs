@@ -13,7 +13,7 @@ use futures::TryStreamExt;
 use ipnet::Ipv4Net;
 use rtnetlink::packet_route::address::AddressAttribute;
 use rtnetlink::packet_route::link::LinkAttribute;
-use rtnetlink::packet_route::route::{RouteAddress, RouteAttribute};
+use rtnetlink::packet_route::route::{RouteAddress, RouteAttribute, RouteHeader};
 use rtnetlink::{Handle, LinkUnspec, RouteMessageBuilder};
 
 use crate::routes::AttachedNetwork;
@@ -186,7 +186,9 @@ impl Netlink {
 
     /// `ip -4 route show dev <index>`: the prefixes routed into the
     /// interface, which on a device an earlier run left are the routes it
-    /// installed.
+    /// installed. Like `ip`, this reads only the main table: the kernel keeps
+    /// an entry of its own for the interface's address in another, `local`,
+    /// which nobody installed and which cannot be removed as a route.
     pub async fn routes_on(&self, interface_index: u32) -> Result<Vec<Ipv4Net>, TransportError> {
         let every = RouteMessageBuilder::<Ipv4Addr>::new().build();
         let mut routes = self.handle.route().get(every).execute();
@@ -205,7 +207,7 @@ impl Netlink {
             let into_this_interface = route.attributes.iter().any(
                 |attribute| matches!(attribute, RouteAttribute::Oif(index) if *index == interface_index),
             );
-            if !into_this_interface {
+            if !into_this_interface || route.header.table != RouteHeader::RT_TABLE_MAIN {
                 continue;
             }
             let destination = route

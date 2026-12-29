@@ -202,7 +202,7 @@ impl ConnectionHandler {
         let (handle, outbound) = match self.overlay.admit(&self.connector).await {
             Ok(admitted) => admitted,
             Err(error) => {
-                warn!(peer = %self.peer, connector = %self.connector, %error, "node not admitted");
+                warn!(peer = %self.peer, connector = %self.connector, %error, "connector not admitted");
                 let rejection = RejectedRequest {
                     status: error.http_status(),
                     reason: error.to_string(),

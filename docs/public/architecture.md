@@ -31,6 +31,10 @@ connections. Three parts do it, all in one program, `chord`:
   certificates from it, and signs the file of permissions that relays and
   connectors run from. It never talks to the network.
 
+Chord is run in one of two ways. **Chord Cloud** is Chord run by us: the
+relays, the Console where permissions are set, and the keys that sign them.
+Or you host Chord yourself.
+
 When you host Chord yourself, one machine usually does both the signing and
 the relaying, and `chord server` sets it up: `chord server init --address
 <name>` makes, in `/var/lib/chord`, the certificate authority, the relay's
@@ -46,12 +50,17 @@ There `chord connector join <file>` checks that the certificate in it
 chains to the root in it and that the machine has not joined already,
 keeps what it holds in `/var/lib/chord/identity`, and starts the
 connector; after that, `chord connector run` alone starts it. The file is
-the connector's identity, so it is deleted on both machines once used.
+the connector's identity, so it is deleted on both machines once used. With
+`--ssh`, `add` does this for you: it sends the same file over your own SSH
+connection, joins there, starts the connector as a service, and deletes the
+file.
 `chord server allow <from> <to> --tcp 5432` lets one connector reach
 another, one way: it adds the permission to the file (or the new ports to
-one already there), signs the file again, and says to copy the new signed
-file to the two machines and what to restart. All of these are the
-certificate tool, the relay and the connector as they are.
+one already there) and signs the file again. The relay takes the new signed
+file by itself. Each of the two connectors needs it too, and a restart: for a
+connector added with `--ssh`, `allow` does both, and for one added by hand it
+says what to copy and what to restart. All of these are the certificate tool,
+the relay and the connector as they are.
 
 No packet passes through anything but connectors and relays.
 
@@ -66,11 +75,11 @@ signing one kind of certificate:
 
 | CA | Signs | Lifetime |
 |---|---|---|
-| Connector CA | Connector certificates | 7 days when a control plane issues them, renewed half way through; a year by default from `chord ca issue connector` |
-| Relay CA | Relay certificates | A year by default (`chord ca issue relay`) |
-| Configuration signing CA | The certificates that sign configuration | A day, from the hosted control plane; whatever `chord ca sign --lifetime` is given, when hosting it yourself; a year from `chord server init`, as long as the certificate authority |
+| Connector CA | Connector certificates | 7 days when a control plane issues them, renewed half way through; a year from `chord server add`, and by default from `chord ca issue connector` |
+| Relay CA | Relay certificates | A year from `chord server init`, and by default from `chord ca issue relay` |
+| Configuration signing CA | The certificates that sign configuration | A day, on Chord Cloud; whatever `chord ca sign --lifetime` is given, when hosting it yourself; a year each time `chord server` signs |
 
-The root and the three CAs that `chord ca init` makes last a year. Their keys
+The root and the three CAs that `chord ca init` makes last ten years. Their keys
 are files on disk, which suits one person hosting Chord, not a large
 deployment.
 
@@ -86,15 +95,23 @@ root and, when it dials the relay by a DNS name, that the certificate
 carries that name; a relay dialled by IP address is checked against the
 root alone.
 
-With the hosted control plane, a connector makes its own private key, which
-never leaves it, and trades a one-time token and a signing request for its
-first certificate. It renews over its connection to the control plane half
-way through each certificate's life; a connector can renew only itself. When
-hosting without a control plane, `chord ca issue connector` or `chord
-server add` generates the key on the signing machine instead, and nothing
-renews it; `add` hands the identity over in the one file `chord connector
-join` reads, so the key crosses to the connector's machine in whatever way
-the person copies that file.
+On Chord Cloud, a connector makes its own private key, which never leaves it,
+and trades a one-time token and a signing request for its first certificate.
+It renews over its connection to Chord Cloud's control plane half way through
+each certificate's life; a connector can renew only itself.
+
+When you host Chord yourself, there is no control plane, and the signing
+machine makes each connector's private key: `chord ca issue connector` or
+`chord server add` generates it there. `add` hands the identity over in the
+one file `chord connector join` reads, so the key crosses to the connector's
+machine in whatever way the person copies that file, or over SSH with
+`--ssh`.
+
+Nothing renews a certificate by itself when you host Chord yourself.
+`chord server renew`, which a person runs, gives another year to each
+connector's certificate, the relay's and the signed file, if it has 30 days or
+less left. A connector's new certificate comes with a new private key, which
+reaches it in the same way as the first.
 
 ## Permissions
 
@@ -105,16 +122,18 @@ reachable by default, and there is no setting that opens a network.
 configuration document signed with ES256 (as COSE, RFC 9052) by a
 certificate from the configuration signing CA. A document names the one
 connector it is for and a generation number, so it cannot be replayed at
-another connector or in place of a newer one. There are two sources, and
-both are verified the same way, by the same code:
+another connector, or in place of a newer one that a connector or a running
+relay holds. There are two sources, and both are verified the same way, by the
+same code:
 
 - **Hosting it yourself:** a person writes a permissions file, and
   `chord ca sign` turns it into one signed document per connector, in one
   file that the relay and every connector read at start. To change anything,
-  sign again and restart them.
-- **The hosted service:** Chord's control plane compiles what its customers
-  set in the Console into the same signed documents, and sends them over
-  each relay's and connector's authenticated connection to it.
+  sign again. The relay looks for a new file every two seconds and takes it
+  without a restart; a connector reads its copy only when it starts.
+- **Chord Cloud:** its control plane compiles what customers set in the
+  Console into the same signed documents, and sends them over each relay's
+  and connector's authenticated connection to it.
 
 A relay or connector verifies every document's signature, that its signing
 certificate chains to the root through the configuration signing CA and
@@ -124,7 +143,8 @@ on disk is verified again each time it is read.
 
 **Where they are enforced.** The relay enforces them, on every packet. For
 each packet a connector sends, the relay first checks the source address is
-that connector's own, then checks the packet against the sending connector's
+that connector's own, or one behind it that its document says it stands in
+for, then checks the packet against the sending connector's
 document (destination, protocol and port), then looks the destination up
 only in that connector's network, or in another network a permission of its
 names. A packet no permission covers is dropped. A
@@ -150,21 +170,31 @@ nothing else can reach.
 A relay can also, if it is compromised, deliver packets that no permission
 allows: a connector checks what it sends, not what it is given. Permissions
 are as strong as the relay enforcing them, so run your relays where you
-would run anything else that sees your traffic. With the hosted service, the
+would run anything else that sees your traffic. On Chord Cloud, the
 relays are Chord's.
 
-A relay cannot see a connector's private key, which never leaves the
-connector. It cannot read what applications encrypt end to end, such as TLS
-between a browser and a server. It cannot sign or alter a configuration
-document, so it cannot give a connector permissions or an address the
-signer did not.
+A relay cannot read what applications encrypt end to end, such as TLS
+between a browser and a server. What else it cannot do depends on who hosts
+it:
+
+- **Chord Cloud:** a relay cannot see a connector's private key, which
+  never leaves the connector. It cannot sign or alter a configuration
+  document, so it cannot give a connector permissions or an address the
+  signer did not. Chord holds the signing keys, away from its relays, so Chord
+  itself could sign any permission or issue a certificate for any connector.
+- **Hosting it yourself with `chord server`:** the relay runs on the machine
+  that holds every signing key and that made each connector's private key. So
+  whoever takes over that machine can sign any permission, and can make a
+  certificate for any connector. Guard it as you would guard those keys. A
+  relay run with `chord relay` on a machine of its own needs none of them, and
+  there it can do neither.
 
 ## Not in this repository
 
-- **The hosted control plane** is the service that turns customers' settings
-  into signed documents, issues and renews connector certificates, and tells
-  each relay what its connectors may do; it is Chord's hosted product, not
-  part of this repository.
+- **Chord Cloud's control plane** turns customers' settings into signed
+  documents, issues and renews connector certificates, and tells each relay
+  what its connectors may do. The relays Chord Cloud runs are the ones in this
+  repository; its control plane is closed.
 - **The Console and the Management API** are where Chord's customers sign in
   and set up their networks, connectors and permissions; they are closed
   too, and nothing in this repository needs them.

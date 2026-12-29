@@ -110,6 +110,12 @@ const PING_TIMEOUT: Duration = Duration::from_secs(5);
 /// says nothing is not an error — the advertisement is optional in RFC 9484 —
 /// so the node warns and falls back to the network its configuration names.
 const ROUTE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How long a relay may go on not knowing this connector before that is worth
+/// a warning. One just added is known within moments: a relay looks at its
+/// signed file every two seconds.
+const RELAY_LEARNS_WITHIN: Duration = Duration::from_secs(5);
+
 const RECONNECT_INITIAL_DELAY: Duration = Duration::from_secs(1);
 const RECONNECT_MAX_DELAY: Duration = Duration::from_secs(30);
 
@@ -686,7 +692,7 @@ impl OverlayNode {
                 Some(Stop::Fatal(self.address_changed(assigned)))
             }
             TunnelEvent::RoutesAdvertised(routes) => {
-                info!(?routes, "relay advertised the addresses it carries");
+                info!("the relay carries packets for {}", in_words(&routes));
                 let network = self.relays.network();
                 if let Some(installed) = &mut self.routes {
                     // A routing table this node could not update is not a
@@ -936,6 +942,7 @@ async fn open_first_tunnel(
     status: &watch::Sender<TunnelStatus>,
 ) -> OpenedTunnel {
     let mut backoff = Backoff::new(RECONNECT_INITIAL_DELAY, RECONNECT_MAX_DELAY);
+    let mut unknown_since = None;
     loop {
         relays.wait_until_known().await;
         match open_tunnel(
@@ -948,7 +955,14 @@ async fn open_first_tunnel(
             Ok(connection) => return connection,
             Err(error) => {
                 let delay = backoff.next_delay();
-                warn!(%error, retry_in = ?delay, "could not open a tunnel");
+                let only_early = matches!(error, OpenError::UnknownConnector)
+                    && unknown_since.get_or_insert_with(Instant::now).elapsed()
+                        < RELAY_LEARNS_WITHIN;
+                if only_early {
+                    info!(retry_in = ?delay, "the relay does not know this connector yet; trying again");
+                } else {
+                    warn!(%error, retry_in = ?delay, "could not open a tunnel");
+                }
                 report_open_failure(status, &error);
                 tokio::time::sleep(delay).await;
             }
@@ -1105,7 +1119,7 @@ async fn learn_routes(
         loop {
             match tunnel.next_event().await? {
                 TunnelEvent::RoutesAdvertised(routes) => {
-                    info!(?routes, "relay advertised the addresses it carries");
+                    info!("the relay carries packets for {}", in_words(&routes));
                     return Ok(routes);
                 }
                 TunnelEvent::Packet(packet) => {
@@ -1130,6 +1144,21 @@ async fn learn_routes(
         return Ok(network.into_iter().map(Route::covering).collect());
     };
     advertised
+}
+
+/// The addresses `routes` cover, for a person to read: "100.96.0.0/24,
+/// 10.0.5.0/24".
+fn in_words(routes: &[Route]) -> String {
+    let mut ranges = Vec::new();
+    for route in routes {
+        for prefix in route.prefixes() {
+            ranges.push(match route.protocol {
+                Some(protocol) => format!("{prefix} ({protocol} only)"),
+                None => prefix.to_string(),
+            });
+        }
+    }
+    ranges.join(", ")
 }
 
 /// The prefixes to install for a set of advertised routes.
@@ -1278,6 +1307,8 @@ async fn attach_tun_interface(
 
 #[cfg(test)]
 mod tests {
+    use chord_common::IpProtocol;
+
     use super::*;
 
     #[test]
@@ -1285,5 +1316,15 @@ mod tests {
         let range: Ipv4Net = "10.0.5.0/24".parse().unwrap();
         assert!(behind_in_proxy_mode(&[range]).is_some());
         assert_eq!(behind_in_proxy_mode(&[]), None);
+    }
+
+    #[test]
+    fn what_the_relay_carries_is_said_as_plain_ranges() {
+        let network = Route::covering_range("100.96.0.0/24".parse().unwrap());
+        let mut behind = Route::covering_range("10.0.5.0/24".parse().unwrap());
+        assert_eq!(in_words(&[network, behind]), "100.96.0.0/24, 10.0.5.0/24");
+
+        behind.protocol = Some(IpProtocol::Tcp);
+        assert_eq!(in_words(&[behind]), "10.0.5.0/24 (tcp only)");
     }
 }

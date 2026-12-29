@@ -104,12 +104,12 @@ impl LocalPolicy {
             dst = %packet.destination(),
             protocol = %packet.protocol(),
             transport = ?packet.transport().ok(),
-            ?refusal,
+            %refusal,
             "not sent: this machine's policy refuses it"
         );
         let notice = enforcing.notices.notice_for(packet, now);
         if notice.is_some() {
-            info!(dst = %packet.destination(), ?refusal, "refused a packet from this machine, and told it so");
+            info!(dst = %packet.destination(), %refusal, "refused a packet from this machine, and told it so");
         }
         Outgoing::Refused { notice }
     }

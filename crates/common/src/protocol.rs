@@ -62,6 +62,12 @@ const IP_VERSION_4: u8 = 4;
 /// closed on purpose rather than because something went wrong.
 pub const H3_NO_ERROR: u64 = 0x100;
 
+/// The status a relay refuses a CONNECT-IP request with when it holds no
+/// document for the connector asking. The choice is Chord's, not the RFC's.
+/// A connector tells this refusal from the others, because one that was only
+/// just added may simply have asked before the relay heard of it.
+pub const UNKNOWN_CONNECTOR_STATUS: u16 = 403;
+
 /// The reason phrase a relay puts on the close it sends as it stops. It is
 /// for logs and packet captures: what a connector acts on is the HTTP/3
 /// GOAWAY the relay sends a moment before, which tokio-quiche hands up,
@@ -155,6 +161,7 @@ pub fn validate_connect_ip_response<'a>(
         Some(200..=299) => Err(ProtocolError::RejectedRequest {
             reason: "relay accepted the tunnel without capsule-protocol: ?1".to_owned(),
         }),
+        Some(UNKNOWN_CONNECTOR_STATUS) => Err(ProtocolError::UnknownConnector),
         Some(status) => Err(ProtocolError::RejectedRequest {
             reason: format!("relay answered {status}"),
         }),
@@ -548,6 +555,10 @@ mod tests {
         assert!(
             validate_connect_ip_response(pairs(&[(":status", "401"), ("capsule-protocol", "?1")]))
                 .is_err()
+        );
+        assert_eq!(
+            validate_connect_ip_response(pairs(&[(":status", "403")])),
+            Err(ProtocolError::UnknownConnector)
         );
         assert!(validate_connect_ip_response(pairs(&[])).is_err());
     }

@@ -1,38 +1,30 @@
-//! Running commands on another machine over the person's own `ssh`, for
-//! `chord server` to put a connector's files in place there.
+//! Running commands on another machine over the person's own `ssh`, to set
+//! up a connector there from where they sit.
 //!
 //! It holds no credentials of its own: it runs the `ssh` on `PATH` with the
 //! destination as given, so the person's keys, agent and SSH config decide
 //! how the machine is reached, exactly as when they type `ssh` themselves.
+//! `chord server` often runs under `sudo`, for its folder; it is still the
+//! `ssh` of the person who typed `sudo`, not root's (see [`YourSsh`]).
 //!
 //! What needs root happens in two parts. First each file goes up as the
 //! person's own login, with no terminal (`ssh -T`), into a temporary file
 //! only that login can read. Then one `ssh -t` runs `sudo` once for all the
-//! root work, so a password prompt reaches the person's terminal, and asks
-//! at most once per command. The terminal cannot carry the file as well:
-//! with bytes piped in, `ssh` gives `sudo` no terminal to ask on. The
-//! temporary files are removed in that same command, whether `sudo` and
-//! the work succeed or not, so nothing is left on the machine.
+//! root work, on the person's own terminal, so they see its password prompt
+//! and answer it there. The terminal cannot carry the file as well: with
+//! bytes piped in, `ssh` gives `sudo` no terminal to ask on. The temporary
+//! files are removed in that same command, whether `sudo` and the work
+//! succeed or not, so nothing is left on the machine.
 //!
 //! Every command runs under `sh -c`, so a login shell that is not a POSIX
-//! one reads it the same. The steps are Linux with `systemd`: the connector
-//! is installed as one service, `chord-connector`, that starts on boot and
-//! restarts when it stops.
+//! one reads it the same.
 
 use std::fmt::Write as _;
 use std::io::Write as _;
-#[cfg(test)]
 use std::path::Path;
-use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, anyhow, bail};
-
-/// The service `chord server add --ssh` installs on a connector's machine.
-pub const SERVICE: &str = "chord-connector";
-
-/// Where the service's unit is written on the machine.
-pub const SERVICE_UNIT_PATH: &str = "/etc/systemd/system/chord-connector.service";
 
 /// Writes standard input into a new file only the login can read, and
 /// prints its path.
@@ -40,9 +32,12 @@ const UPLOAD: &str = r#"sh -c 'umask 077; f=$(mktemp) && cat > "$f" && echo "$f"
 
 /// Runs its first argument as a script under `sudo`, with the rest as the
 /// script's `$1`, `$2`…, then removes those files as the login, so they go
-/// even when `sudo` refuses, and exits as the script did.
-const AS_ROOT: &str =
-    r#"script=$1; shift; sudo sh -c "$script" sh "$@"; status=$?; rm -f "$@"; exit $status"#;
+/// even when `sudo` refuses, and exits as the script did. A login that is
+/// root already needs no `sudo`, and its machine may have none.
+///
+/// What the script prints is kept back, and shown only if it fails. What
+/// `sudo` itself prints is not: its password prompt must reach the person.
+const AS_ROOT: &str = r#"script=$1; shift; [ "$(id -u)" -ne 0 ] || sudo() { "$@"; }; sudo sh -c 'said=$(sh -c "$0" sh "$@" 2>&1) || { status=$?; printf "%s\n" "$said"; exit $status; }' "$script" "$@"; status=$?; rm -f "$@"; exit $status"#;
 
 /// How many of the remote's last lines a failure quotes.
 const QUOTED_LINES: usize = 5;
@@ -54,24 +49,26 @@ const SSH_FAILED: i32 = 255;
 #[derive(Debug)]
 pub struct Remote {
     destination: String,
-    program: PathBuf,
+    ssh: YourSsh,
 }
 
 impl Remote {
     pub fn new(destination: &str) -> Self {
         Self {
             destination: destination.to_owned(),
-            program: PathBuf::from("ssh"),
+            ssh: YourSsh::found_by(|name| std::env::var(name).ok()),
         }
     }
 
     /// The same, through another program in `ssh`'s place: a stand-in that
     /// records what it was asked, so tests need no machine.
-    #[cfg(test)]
     pub fn with_program(destination: &str, program: &Path) -> Self {
         Self {
             destination: destination.to_owned(),
-            program: program.to_owned(),
+            ssh: YourSsh {
+                words: vec![program.display().to_string()],
+                agent_lost_by: None,
+            },
         }
     }
 
@@ -136,8 +133,9 @@ impl Remote {
     /// Says "<destination>: <step>…" and runs `script` as root, through one
     /// `sudo` on the person's terminal, with `files` (paths [`Self::upload`]
     /// returned) as its `$1`, `$2`…; the files are removed afterwards,
-    /// however it went.
-    pub fn as_root(&self, step: &str, script: &str, files: &[String]) -> Result<String> {
+    /// however it went. If it fails, what the script printed is on the
+    /// person's terminal, just above the error.
+    pub fn as_root(&self, step: &str, script: &str, files: &[String]) -> Result<()> {
         println!("{}: {step}…", self.destination);
         let command = format!(
             "sh -c {} sh {}{}{}",
@@ -146,20 +144,28 @@ impl Remote {
             if files.is_empty() { "" } else { " " },
             words(files)
         );
-        self.output_of(step, &command, true, None).map_err(|error| {
-            if files.is_empty() {
-                error
-            } else {
-                anyhow!(
-                    "{error:#}\nWhat was sent to {} for it was removed again.",
-                    self.destination
-                )
-            }
-        })
+        self.output_of(step, &command, true, None)
+            .map(drop)
+            .map_err(|error| {
+                if files.is_empty() {
+                    error
+                } else {
+                    anyhow!(
+                        "{error:#}\nWhat was sent to {} for it was removed again.",
+                        self.destination
+                    )
+                }
+            })
     }
 
-    /// Runs `command`, on the person's terminal when `terminal` (so `sudo`
-    /// can ask there), with `stdin` as its standard input when given.
+    /// Runs `command`, on the person's terminal when `terminal`, with
+    /// `stdin` as its standard input when given, and returns what it
+    /// printed.
+    ///
+    /// On the terminal it returns nothing. There `sudo`'s password prompt
+    /// arrives on `ssh`'s standard output with everything else, so reading
+    /// that output here would hide the prompt and leave the person waiting
+    /// on a silent screen.
     fn output_of(
         &self,
         step: &str,
@@ -173,17 +179,26 @@ impl Remote {
             // Kept from the terminal, so it cannot take what the person types.
             (None, false) => Stdio::null(),
         };
-        let mut child = Command::new(&self.program)
+        let output = if terminal {
+            Stdio::inherit()
+        } else {
+            Stdio::piped()
+        };
+        let mut child = Command::new(&self.ssh.words[0])
+            .args(&self.ssh.words[1..])
             .args([
                 if terminal { "-t" } else { "-T" },
+                // Without it every step on the terminal ends by saying
+                // "Connection to … closed.", as if something had failed.
+                "-oLogLevel=ERROR",
                 &self.destination,
                 command,
             ])
             .stdin(input)
-            .stdout(Stdio::piped())
+            .stdout(output)
             .stderr(Stdio::inherit())
             .spawn()
-            .with_context(|| format!("cannot run {}", self.program.display()))?;
+            .with_context(|| format!("cannot run {}", self.ssh.words.join(" ")))?;
 
         // Written while the output is read, so a command that prints as it
         // reads cannot fill its pipe and stop both sides.
@@ -209,7 +224,11 @@ impl Remote {
             return Ok(printed);
         }
         let status = match output.status.code() {
-            Some(SSH_FAILED) => format!("ssh could not reach {}", self.destination),
+            Some(SSH_FAILED) => format!(
+                "ssh could not reach {}{}",
+                self.destination,
+                self.ssh.what_to_try()
+            ),
             Some(code) => format!("it exited with status {code}"),
             None => "it was stopped by a signal".to_owned(),
         };
@@ -222,6 +241,71 @@ impl Remote {
             "{}: {step} failed: {status}{quoted}",
             self.destination
         ))
+    }
+}
+
+/// How to run `ssh` as the person at the keyboard.
+///
+/// When `sudo` made this program root, root's `ssh` would have neither their
+/// keys nor their config, so theirs is run as them. Someone who logged in as
+/// root is that person, and keeps root's.
+#[derive(Debug, PartialEq, Eq)]
+struct YourSsh {
+    /// The program to run, and the words before `ssh`'s own arguments.
+    words: Vec<String>,
+    /// Who the person is, when `sudo` kept their SSH agent from this
+    /// program: a key held only there cannot be used.
+    agent_lost_by: Option<String>,
+}
+
+impl YourSsh {
+    /// `environment` looks up a variable.
+    fn found_by(environment: impl Fn(&str) -> Option<String>) -> Self {
+        let person = match (environment("LOGNAME"), environment("SUDO_USER")) {
+            (Some(login), Some(person)) if login == "root" && person != "root" => person,
+            _ => {
+                return Self {
+                    words: vec!["ssh".to_owned()],
+                    agent_lost_by: None,
+                };
+            }
+        };
+        let mut words = ["sudo", "-H", "-u", &person].map(str::to_owned).to_vec();
+        let agent = environment("SSH_AUTH_SOCK");
+        // This second `sudo` drops the variable too, so `env` sets it again
+        // on the far side.
+        if let Some(socket) = &agent {
+            words.extend(["env".to_owned(), format!("SSH_AUTH_SOCK={socket}")]);
+        }
+        words.push("ssh".to_owned());
+        Self {
+            words,
+            agent_lost_by: agent.is_none().then_some(person),
+        }
+    }
+
+    /// What to add when `ssh` fails: nothing, unless the reason may be the
+    /// agent `sudo` dropped.
+    fn what_to_try(&self) -> String {
+        let Some(person) = &self.agent_lost_by else {
+            return String::new();
+        };
+        let typed: Vec<String> = std::env::args().skip(1).map(|word| typed(&word)).collect();
+        format!(
+            ".\nsudo keeps {person}'s ssh agent from chord. If your key is in the agent, run:\n  \
+             sudo --preserve-env=SSH_AUTH_SOCK chord {}",
+            typed.join(" ")
+        )
+    }
+}
+
+/// `word` as a person would type it: quoted only if it must be.
+fn typed(word: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "-_./:@=,+".contains(c);
+    if !word.is_empty() && word.chars().all(plain) {
+        word.to_owned()
+    } else {
+        shell_word(word)
     }
 }
 
@@ -239,117 +323,8 @@ pub fn shell_word(text: &str) -> String {
     format!("'{}'", text.replace('\'', r"'\''"))
 }
 
-/// The `systemd` unit that runs the connector joined on the machine, started
-/// on boot once the network is up, and again two seconds after it stops.
-pub fn service_unit(chord_path: &str) -> String {
-    format!(
-        "[Unit]\n\
-         Description=Chord connector\n\
-         After=network-online.target\n\
-         Wants=network-online.target\n\
-         \n\
-         [Service]\n\
-         ExecStart={chord_path} connector run\n\
-         Restart=always\n\
-         RestartSec=2\n\
-         \n\
-         [Install]\n\
-         WantedBy=multi-user.target\n"
-    )
-}
-
 #[cfg(test)]
-#[allow(clippy::unwrap_used, reason = "a test that fails may stop")]
-pub mod stand_in {
-    //! A program in `ssh`'s place for tests: a shell script that records
-    //! each call's arguments, and its standard input when the command takes
-    //! one, and answers as each test says.
-
-    use std::path::{Path, PathBuf};
-
-    /// How the stand-in answers an upload, as a machine would: the path of
-    /// a new temporary file, numbered by the call.
-    pub const UPLOADS: &str = "  *mktemp*) echo \"/tmp/tmp.$n\" ;;";
-
-    /// One call the stand-in received.
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    pub struct Call {
-        pub terminal: String,
-        pub destination: String,
-        pub command: String,
-        /// What arrived on standard input, for a command that reads it.
-        pub stdin: Option<Vec<u8>>,
-    }
-
-    /// The stand-in, in its folder.
-    pub struct StandIn {
-        pub program: PathBuf,
-        dir: PathBuf,
-    }
-
-    impl StandIn {
-        /// A stand-in answering with `answers`: the arms of a shell `case
-        /// "$command" in … esac`, each printing and exiting as the test
-        /// needs. A command no arm matches prints nothing and succeeds. In
-        /// an arm, `$(seen TEXT)` is how many calls so far, this one
-        /// included, had a command containing `TEXT`.
-        pub fn new(dir: &Path, answers: &str) -> Self {
-            std::fs::create_dir_all(dir).unwrap();
-            let program = dir.join("ssh");
-            let script = format!(
-                r#"#!/bin/sh
-dir='{dir}'
-n=$(ls "$dir"/call-*.args 2>/dev/null | wc -l | tr -d ' ')
-printf '%s\n%s\n%s' "$1" "$2" "$3" > "$dir/call-$n.args"
-command="$3"
-case "$command" in
-  *mktemp*) cat > "$dir/call-$n.stdin" ;;
-esac
-seen() {{ cat "$dir"/call-*.args | grep -c -F -- "$1"; }}
-case "$command" in
-{answers}
-esac
-exit 0
-"#,
-                dir = dir.display()
-            );
-            std::fs::write(&program, script).unwrap();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-            }
-            Self {
-                program,
-                dir: dir.to_owned(),
-            }
-        }
-
-        /// Every call so far, in the order they came.
-        pub fn calls(&self) -> Vec<Call> {
-            let mut calls = Vec::new();
-            for n in 0.. {
-                let Ok(args) = std::fs::read_to_string(self.dir.join(format!("call-{n}.args")))
-                else {
-                    break;
-                };
-                let mut parts = args.splitn(3, '\n');
-                let mut next = || parts.next().unwrap_or_default().to_owned();
-                calls.push(Call {
-                    terminal: next(),
-                    destination: next(),
-                    command: next(),
-                    stdin: std::fs::read(self.dir.join(format!("call-{n}.stdin"))).ok(),
-                });
-            }
-            calls
-        }
-
-        pub fn commands(&self) -> Vec<String> {
-            self.calls().into_iter().map(|call| call.command).collect()
-        }
-    }
-}
+pub mod stand_in;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, reason = "a test that fails may stop")]
@@ -357,7 +332,7 @@ mod tests {
     use super::stand_in::{StandIn, UPLOADS};
     use super::*;
 
-    fn scratch(name: &str) -> PathBuf {
+    fn scratch(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("chord-ssh-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         dir
@@ -433,18 +408,21 @@ mod tests {
         assert_eq!(call.terminal, "-t");
         assert_eq!(
             call.command,
-            r#"sh -c 'script=$1; shift; sudo sh -c "$script" sh "$@"; status=$?; rm -f "$@"; exit $status' sh 'install -m 644 "$1" /x && cat "$2"' '/tmp/tmp.0' '/tmp/tmp.1'"#
+            format!(
+                r#"sh -c {} sh 'install -m 644 "$1" /x && cat "$2"' '/tmp/tmp.0' '/tmp/tmp.1'"#,
+                shell_word(AS_ROOT)
+            )
         );
     }
 
-    /// The command `as_root` sends, run by a real `sh` with `sudo` standing
-    /// in, removes its files when the work fails too.
-    #[test]
-    fn the_files_go_even_when_the_root_work_fails() {
-        let dir = scratch("as-root-sh");
+    /// Runs what `as_root` sends in a real `sh`, with a stand-in for `sudo`
+    /// that asks for a password as `sudo` does without a terminal, on
+    /// standard error. Returns its exit status, and what a person would see.
+    fn root_work(name: &str, script: &str) -> (Option<i32>, String, bool) {
+        let dir = scratch(name);
         std::fs::create_dir_all(&dir).unwrap();
         let sudo = dir.join("sudo");
-        std::fs::write(&sudo, "#!/bin/sh\nexec \"$@\"\n").unwrap();
+        std::fs::write(&sudo, "#!/bin/sh\necho 'Password:' >&2\nexec \"$@\"\n").unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -452,33 +430,50 @@ mod tests {
         }
         let sent = dir.join("sent");
         std::fs::write(&sent, "x").unwrap();
-        let status = Command::new("sh")
-            .args([
-                "-c",
-                AS_ROOT,
-                "sh",
-                "test -f \"$1\" && exit 3",
-                sent.to_str().unwrap(),
-            ])
+        let output = Command::new("sh")
+            .args(["-c", AS_ROOT, "sh", script, sent.to_str().unwrap()])
             .env(
                 "PATH",
                 format!("{}:{}", dir.display(), std::env::var("PATH").unwrap()),
             )
-            .status()
+            .output()
             .unwrap();
-        assert_eq!(
-            status.code(),
-            Some(3),
-            "the script saw its file, then failed"
+        let seen = [output.stderr, output.stdout].concat();
+        (
+            output.status.code(),
+            String::from_utf8(seen).unwrap(),
+            sent.exists(),
+        )
+    }
+
+    /// The person sees `sudo` ask, and nothing of the work, which says how
+    /// to do by hand what is being done for them.
+    #[test]
+    fn root_work_that_succeeds_shows_only_the_password_prompt() {
+        let (status, seen, file_is_left) =
+            root_work("as-root-works", "test -f \"$1\" && echo chatter");
+        assert_eq!(status, Some(0));
+        assert_eq!(seen, "Password:\n");
+        assert!(!file_is_left);
+    }
+
+    #[test]
+    fn root_work_that_fails_says_why_and_still_removes_its_files() {
+        let (status, seen, file_is_left) = root_work(
+            "as-root-fails",
+            "test -f \"$1\" && echo 'already joined as db-1' >&2; exit 3",
         );
-        assert!(!sent.exists());
+        assert_eq!(status, Some(3));
+        assert_eq!(seen, "Password:\nalready joined as db-1\n");
+        assert!(!file_is_left);
     }
 
     #[test]
     fn a_failing_step_is_named_with_the_remotes_last_lines() {
         let ssh = StandIn::new(
             &scratch("fails"),
-            "  *join*) echo 'reading the file'; echo 'already joined as db-1'; exit 1 ;;\n  \
+            "  *join*) exit 1 ;;\n  \
+             *log*) echo 'one'; echo 'two'; exit 1 ;;\n  \
              *version*) exit 255 ;;",
         );
         let remote = Remote::with_program("web-1", &ssh.program);
@@ -492,8 +487,14 @@ mod tests {
             .to_string();
         assert_eq!(
             error,
-            "web-1: join failed: it exited with status 1\n  reading the file\n  already joined as db-1\n\
+            "web-1: join failed: it exited with status 1\n\
              What was sent to web-1 for it was removed again."
+        );
+
+        let error = remote.run("read", "log").unwrap_err().to_string();
+        assert_eq!(
+            error,
+            "web-1: read failed: it exited with status 1\n  one\n  two"
         );
 
         let error = remote
@@ -506,23 +507,57 @@ mod tests {
         );
     }
 
+    fn found(environment: &[(&str, &str)]) -> YourSsh {
+        YourSsh::found_by(|name| {
+            environment
+                .iter()
+                .find(|(named, _)| *named == name)
+                .map(|(_, value)| (*value).to_owned())
+        })
+    }
+
     #[test]
-    fn the_service_runs_the_connector_and_starts_on_boot() {
-        let unit = service_unit("/usr/local/bin/chord");
-        for line in [
-            "ExecStart=/usr/local/bin/chord connector run",
-            "Restart=always",
-            "RestartSec=2",
-            "After=network-online.target",
-            "Wants=network-online.target",
-            "WantedBy=multi-user.target",
+    fn without_sudo_it_is_plain_ssh() {
+        for environment in [
+            &[("LOGNAME", "ana")][..],
+            &[("LOGNAME", "root")],
+            &[("LOGNAME", "root"), ("SUDO_USER", "root")],
         ] {
-            assert!(
-                unit.lines().any(|written| written == line),
-                "{line}\n{unit}"
-            );
+            let ssh = found(environment);
+            assert_eq!(ssh.words, ["ssh"], "{environment:?}");
+            assert_eq!(ssh.what_to_try(), "", "{environment:?}");
         }
-        assert!(unit.starts_with("[Unit]\n"));
+    }
+
+    #[test]
+    fn under_sudo_it_is_the_persons_own_ssh_with_their_agent() {
+        let sudo = [("LOGNAME", "root"), ("SUDO_USER", "ana")];
+        let ssh = found(&[&sudo[..], &[("SSH_AUTH_SOCK", "/tmp/agent.1")]].concat());
+        assert_eq!(
+            ssh.words,
+            [
+                "sudo",
+                "-H",
+                "-u",
+                "ana",
+                "env",
+                "SSH_AUTH_SOCK=/tmp/agent.1",
+                "ssh"
+            ]
+        );
+        assert_eq!(ssh.what_to_try(), "");
+
+        let ssh = found(&sudo);
+        assert_eq!(ssh.words, ["sudo", "-H", "-u", "ana", "ssh"]);
+        let hint = ssh.what_to_try();
+        assert!(
+            hint.contains("sudo keeps ana's ssh agent from chord."),
+            "{hint}"
+        );
+        assert!(
+            hint.contains("\n  sudo --preserve-env=SSH_AUTH_SOCK chord "),
+            "{hint}"
+        );
     }
 
     #[test]

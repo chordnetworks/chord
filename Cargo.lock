@@ -401,7 +401,7 @@ dependencies = [
 
 [[package]]
 name = "chord"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "boring",
@@ -421,7 +421,7 @@ dependencies = [
 
 [[package]]
 name = "chord-ca"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -448,7 +448,7 @@ dependencies = [
 
 [[package]]
 name = "chord-common"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytes",
  "ipnet",
@@ -464,7 +464,7 @@ dependencies = [
 
 [[package]]
 name = "chord-connector"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "boring",
@@ -485,6 +485,7 @@ dependencies = [
  "rtnetlink",
  "serde_json",
  "smoltcp",
+ "socket2",
  "thiserror 2.0.20",
  "tokio",
  "tokio-boring",
@@ -495,7 +496,7 @@ dependencies = [
 
 [[package]]
 name = "chord-identity"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "boring",
  "chord-common",
@@ -507,7 +508,7 @@ dependencies = [
 
 [[package]]
 name = "chord-proto"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "boring",
  "chord-ca",
@@ -534,7 +535,7 @@ dependencies = [
 
 [[package]]
 name = "chord-relay"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "async-trait",

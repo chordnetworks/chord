@@ -28,6 +28,13 @@ pub enum OpenError {
     #[error("no relay could be reached: {}", .attempts.join("; "))]
     Unreachable { attempts: Vec<String> },
 
+    /// Every relay answered, and none holds a document for this connector.
+    #[error(
+        "the relay does not know this connector (it answered 403): the connector may have been \
+         removed or disabled, or the relay may not have the newest signed file"
+    )]
+    UnknownConnector,
+
     /// A relay assigned an address the configuration does not. The tunnel is
     /// refused: two sources of truth disagreeing about who this machine is
     /// is a fault to report, not something to guess past.
@@ -147,12 +154,18 @@ pub async fn open_tunnel(
     }
 
     let mut attempts = Vec::new();
+    let mut unknown_to_all = true;
     for relay in candidates.relays {
         info!(%relay, "connecting to relay");
         let tunnel = match establish(&relay, &tls).await {
             Ok(tunnel) => tunnel,
             Err(error) => {
-                warn!(%relay, %error, "relay unreachable");
+                // Whether being unknown is worth a warning depends on how
+                // long it has gone on, which only the caller can tell.
+                if !matches!(error, TransportError::UnknownConnector) {
+                    warn!(%relay, %error, "relay unreachable");
+                    unknown_to_all = false;
+                }
                 attempts.push(format!("{relay}: {error}"));
                 continue;
             }
@@ -172,6 +185,9 @@ pub async fn open_tunnel(
             });
         }
         return Ok(OpenedTunnel { tunnel, relay });
+    }
+    if unknown_to_all {
+        return Err(OpenError::UnknownConnector);
     }
     Err(OpenError::Unreachable { attempts })
 }

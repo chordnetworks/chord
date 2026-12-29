@@ -7,6 +7,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::collections::HashSet;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -18,6 +19,7 @@ use chord_common::{
     OverlayNetwork, PortRange, RelayName, TrustDomain,
 };
 use chord_connector::client::RelayClient;
+use chord_connector::relays::{Candidates, OpenError, open_tunnel};
 use chord_connector::tls::{ClientIdentity, ClientTls, TlsTrust};
 use chord_identity::TrustAnchors;
 use chord_identity::verification::ConnectorTrust;
@@ -279,6 +281,55 @@ async fn agent_rejects_untrusted_relay_certificate() {
     );
 
     let _ = stop_relay.send(());
+}
+
+/// A connector keeps trying for as long as a relay is away, so whatever a
+/// failed attempt left open would add up until the process ran out of file
+/// descriptors. The relay here receives and never answers, as one that is
+/// down looks from a connector.
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_attempts_to_reach_a_relay_leave_no_socket_open() {
+    const ATTEMPTS: usize = 3;
+    let pki = TestPki::new();
+    let silent = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let relay = HttpsEndpoint::parse(&format!("https://{}", silent.local_addr().unwrap())).unwrap();
+
+    let attempts = futures::future::join_all(
+        (0..ATTEMPTS).map(|_| RelayClient::connect(relay.clone(), &pki.a)),
+    );
+    let mut dialled_from = HashSet::new();
+    let mut buffer = [0; 2048];
+    tokio::pin!(attempts);
+    let outcomes = loop {
+        tokio::select! {
+            outcomes = &mut attempts => break outcomes,
+            received = silent.recv_from(&mut buffer) => {
+                dialled_from.insert(received.unwrap().1.port());
+            }
+        }
+    };
+
+    assert!(outcomes.iter().all(Result::is_err), "{outcomes:?}");
+    assert_eq!(dialled_from.len(), ATTEMPTS);
+    for port in dialled_from {
+        assert_port_is_let_go(port).await;
+    }
+}
+
+/// Waits for whoever holds a UDP port on this machine to close its socket,
+/// which is when the port can be bound again.
+async fn assert_port_is_let_go(port: u16) {
+    let bound = async {
+        while std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port)).is_err() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    assert!(
+        timeout(TEST_TIMEOUT, bound).await.is_ok(),
+        "the socket on port {port} is still open"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1364,8 +1415,17 @@ async fn a_machine_with_no_document_is_refused_for_the_right_reason() {
     tell(&documents, &pki, &a_and_b_bound_both_ways());
     let node_a = establish_tunnel(relay.clone(), &pki.a).await.unwrap();
     let unknown = pki.identity(CONNECTOR_C, &IdentityShape::Valid);
-    let error = establish_tunnel(relay, &unknown).await.unwrap_err();
-    assert!(error.contains("403"), "once it has been told: {error}");
+    let candidates = Candidates {
+        relays: vec![HttpsUrl::parse(&relay.to_string()).unwrap()],
+        expected_address: None,
+    };
+    let opened = timeout(TEST_TIMEOUT, open_tunnel(candidates, unknown, false))
+        .await
+        .unwrap();
+    assert!(
+        matches!(opened, Err(OpenError::UnknownConnector)),
+        "once it has been told: {opened:?}"
+    );
 
     close(node_a).await;
     let _ = stop_relay.send(());

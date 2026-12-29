@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: A security problem
+    url: https://github.com/chordnetworks/chord/blob/main/SECURITY.md
+    about: Please tell us privately, not in an issue.
+  - name: The docs
+    url: https://github.com/chordnetworks/chord/blob/main/docs/README.md
+    about: Try it, host it yourself, permissions, renewing.

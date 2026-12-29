@@ -8,6 +8,8 @@
 //! agent:
 //!
 //! ```text
+//! service       chord-connector stopped and removed, where a set-up with
+//!               `--ssh` installed it (`over_ssh.rs`, called before this)
 //! forwarding    switched back off on each interface the agent recorded
 //!               switching on, and only those: where somebody else had it on,
 //!               it stays on

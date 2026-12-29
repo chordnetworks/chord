@@ -55,7 +55,8 @@ enum CaCommand {
 
     /// Sign a permissions file: every connector's document, in one file the
     /// relay and the connectors run from with `--configuration`, with no
-    /// control plane. Sign it again, and restart them, to change anything.
+    /// control plane. To change anything, sign it again: the relay takes the
+    /// new file by itself, and a connector needs it copied and a restart.
     Sign {
         /// The PKI made by `init`.
         #[arg(long)]
@@ -76,7 +77,7 @@ enum CaCommand {
         /// How long the signed file can be used: a number followed by s, m,
         /// h or d. Once it has passed, the relay and connectors refuse the
         /// file and it must be signed again. It cannot usefully outlast the
-        /// PKI, whose CAs `init` makes for a year.
+        /// PKI, whose CAs `init` makes for ten years.
         #[arg(long, value_parser = parse_duration)]
         lifetime: Duration,
     },
