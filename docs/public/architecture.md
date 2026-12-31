@@ -186,7 +186,9 @@ Keys are replaced every two minutes while there is traffic.
 - **Traffic with a connector that is too old to encrypt,** or that has not
   answered within two seconds. It is carried as it was before, readable by
   the relay, so that connectors can be updated one at a time. `chord status`
-  names each such connector. Once a pair of connectors has encrypted, neither
+  names each such connector. When you host Chord yourself, it is the same with
+  permissions last signed by a `chord` older than 0.1.2, which do not say which
+  connector is at each address. Once a pair of connectors has encrypted, neither
   ever sends the other anything readable again, or accepts it. Each remembers
   this in its identity folder, under `state/`. If that is deleted, the
   connector starts again as if the two had never encrypted. A relay that

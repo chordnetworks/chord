@@ -157,13 +157,72 @@ run Chord at all. See [Permissions](permissions.md).
 | To | Run |
 |---|---|
 | See when each machine's certificate ends | `sudo chord status` on the server |
-| See one machine's address and relay | `sudo chord status` on that machine |
+| See one machine's address and relay, and whether its traffic is encrypted | `sudo chord status` on that machine |
 | See what one machine is doing | `sudo journalctl -u chord-connector` on that machine |
 | Take a machine off Chord | `sudo chord connector uninstall` on that machine. See [below](#take-a-machine-off-chord) |
 | Renew what is about to expire | `sudo chord server renew`, in the last month before it does. See [Renewing](renewing.md) |
+| Move to a newer Chord | See [Update Chord](#update-chord) |
 
 When traffic is refused, the machine that sent it says so in its log, with the
 address it was trying to reach.
+
+## Your relay cannot read what it carries
+
+What one machine sends another is encrypted between the two. There is nothing to
+switch on. On `web-1`:
+
+```bash
+sudo chord status
+```
+
+```text
+traffic with 100.96.0.3 is encrypted between the two, since 31 December 2026
+```
+
+If a line says `is not encrypted`, it also says why. A Chord older than 0.1.2 is one
+reason: [update it](#update-chord).
+
+Want to see for yourself? Your relay can print every packet it carries. On the
+server:
+
+```bash
+sudo systemctl stop chord-server
+sudo chord server run --print-traffic
+```
+
+Give the machines half a minute to come back, then send something from `web-1` to
+`db-1`. Each packet gets a line like this one, then its bytes, then any text in them:
+
+```text
+carried 100.96.0.2 to 100.96.0.3, tcp, 200 bytes, encrypted by the connectors
+```
+
+What you sent is not there to read. When you have looked, press Ctrl-C and run `sudo
+systemctl start chord-server`. Do not leave the printing on: anything that is not
+encrypted is printed readable.
+
+## Update Chord
+
+The server goes first, then each machine. On the server:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/chordnetworks/chord/main/install.sh | sh
+sudo chord ca sign --dir /var/lib/chord /var/lib/chord/permissions.toml --out /var/lib/chord/permissions.signed --lifetime 365d
+sudo systemctl restart chord-server
+```
+
+The second line signs the same permissions again. Do not skip it when you come from
+0.1.1: a file that 0.1.1 signed does not say enough for two machines to encrypt. The
+machines reconnect by themselves, which can take half a minute.
+
+Then, for each machine, run the same `curl` line on it, and [give it the new
+file](#give-a-machine-the-new-permissions-by-hand), which also restarts its connector.
+You do this by hand here, even for machines you added with `--ssh`.
+
+Machines you have updated and machines you have not still reach each other. Until both
+are done, the relay can read what their programs do not encrypt themselves. Once two
+machines have encrypted, neither takes anything readable from the other again. So do
+not put one back to 0.1.1: the two would stop reaching each other.
 
 ## Add a machine by hand
 

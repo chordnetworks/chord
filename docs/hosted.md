@@ -30,8 +30,8 @@ sudo chord connector run
 To have the machine do that by itself, use the shortcut below, or
 [make it a service](self-hosting.md#keep-a-connector-running).
 
-`sudo chord status` shows the connector's id, its address, and when its certificate
-ends.
+`sudo chord status` shows the connector's id, its address, when its certificate ends,
+and whether its traffic with each other machine is encrypted.
 
 ## Or set it up from your own computer
 
@@ -81,6 +81,31 @@ chord connector run --identity-dir ~/.chord
 
 The second line starts it every time after, and `chord status --identity-dir
 ~/.chord` says what it is.
+
+## Our relay cannot read what it carries
+
+What one machine sends another is encrypted between the two, with nothing to switch
+on. The relay sees which machine sends to which, on what port, how much and when, and
+not what is said. [How Chord is built](public/architecture.md#relay-visibility) has
+the detail.
+
+## Update Chord
+
+On the machine, run the install line again, then restart its connector:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/chordnetworks/chord/main/install.sh | sh
+sudo systemctl restart chord-connector
+```
+
+If the connector runs in a terminal, press Ctrl-C there and start it again, in place
+of the second line.
+
+Encryption between machines came with 0.1.2, and two machines encrypt once both have
+it. Until then they still reach each other, and the relay can read what their programs
+do not encrypt themselves. Once two have encrypted, neither takes anything readable
+from the other again. So do not put one back to 0.1.1: the two would stop reaching
+each other.
 
 ## Take a machine off Chord
 

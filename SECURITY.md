@@ -22,6 +22,10 @@ far as you can. A rough report is better than none.
 
 **What is in scope:** the code in this repository: the connector, the
 relay and `chord ca`. [How Chord is built](docs/public/architecture.md) says
-what each is meant to guarantee, and what it does not: for example, a relay
-reads the traffic it forwards, by design, so that is not a vulnerability. A
-problem in Chord Cloud can be reported the same way.
+what each is meant to guarantee. For example, from Chord 0.1.2 what your
+programs send is encrypted from one connector to the other, so a relay passes
+it on and never reads it. To check each packet against your permissions, a
+relay still sees which connector talks to which, on which protocol and ports,
+and how much and when. If you find a relay that can learn more than that page
+says, we want to hear about it. A problem in Chord Cloud can be reported the
+same way.

@@ -35,6 +35,9 @@ through until they approve it. By *trustless* we mean that neither side opens it
 network to the other: a permission names what may be reached, and they can take back
 what they approved whenever they like.
 
+What your programs send is encrypted from one machine on Chord to the other. The
+relay in the middle passes it on, and cannot read it.
+
 Or join up your own: a server in one cloud, a database in another, a machine under a
 desk. Each gets a private address, as if they were all on one network, and nothing
 reaches anything until you say it may.
@@ -126,6 +129,11 @@ reboot.
 3. **You decide what gets through.** A *permission* says "`web-1` may reach
    `db-1` on TCP port 80". The relay checks every packet against your
    permissions, and drops the rest.
+4. **The relay cannot read what it carries.** Each connector encrypts what your
+   programs send, with WireGuard's design, so that only the connector at the other
+   end can open it. The relay still sees what it needs for its check, such as the
+   addresses, the protocol and the ports, and how much is sent and when. This is so
+   on Chord Cloud and on a server of your own, with nothing to switch on.
 
 Your programs do not change. They use the private address, as they would on a
 local network.
@@ -174,8 +182,12 @@ part of Chord Cloud, and is not in this repository.
   can [build one](docs/building.md#on-a-mac).
 - **All traffic goes through the relay.** Machines do not connect to each other
   directly.
-- **A relay can read what your programs do not encrypt.** It has to look at each
-  packet to check it. Keep using HTTPS and TLS, or run the relay yourself.
+- **Encryption between machines came with Chord 0.1.2.** An older one still works,
+  and the relay can read what its programs do not encrypt themselves. `sudo chord
+  status` on a machine says which it is, for each machine it shares a permission
+  with. Once two have encrypted, they never go back. Here is how to update [with a
+  server of your own](docs/self-hosting.md#update-chord) and [on Chord
+  Cloud](docs/hosted.md#update-chord).
 - **You reach a machine by its address,** not yet by its name.
 - **Hosting it yourself means a file, not a web page.** Your permissions live in
   one readable file on your server, and `chord` writes it for you.

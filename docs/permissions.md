@@ -47,7 +47,8 @@ app-1 may now reach 10.0.5.0/24 behind db-1 on TCP port 5432.
 
 `app-1` now reaches port 5432 on anything in `10.0.5.0/24`, by its usual
 address, through `db-1`. Those machines install nothing. To them, the calls come
-from `db-1`'s machine.
+from `db-1`'s machine. Chord encrypts the way from `app-1` to `db-1`. The last step,
+from `db-1` to the machine beside it, is as your programs send it.
 
 The machine in the middle, here `db-1`, needs `nft`, Linux's firewall tool, from
 the `nftables` package. If you install it after `db-1` joined, restart the
