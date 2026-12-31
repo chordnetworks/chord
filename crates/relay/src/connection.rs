@@ -37,6 +37,7 @@ use crate::forwarding::SessionForwarder;
 use crate::masque::{ConnectIpSession, DatagramFlow, RejectedRequest};
 use crate::metrics::EvictionReason;
 use crate::overlay::{Overlay, carried_routes};
+use crate::print_traffic::TrafficPrinter;
 use crate::reached::ReachedLedger;
 
 /// How long a connector has, after the GOAWAY, to close the connection
@@ -51,6 +52,7 @@ pub struct ConnectionHandler {
     controller: ServerH3Controller,
     overlay: Arc<Overlay>,
     reached: Arc<ReachedLedger>,
+    printer: Option<TrafficPrinter>,
     /// Flows announced by the driver whose request headers have not arrived
     /// yet, keyed by flow id (the request's quarter stream id).
     pending_flows: HashMap<u64, DatagramFlow>,
@@ -80,6 +82,7 @@ impl ConnectionHandler {
         controller: ServerH3Controller,
         overlay: Arc<Overlay>,
         reached: Arc<ReachedLedger>,
+        printer: Option<TrafficPrinter>,
     ) -> Self {
         Self {
             peer,
@@ -87,6 +90,7 @@ impl ConnectionHandler {
             controller,
             overlay,
             reached,
+            printer,
             pending_flows: HashMap::new(),
         }
     }
@@ -219,6 +223,7 @@ impl ConnectionHandler {
                     SessionForwarder::new(
                         Arc::clone(&self.overlay),
                         Arc::clone(&self.reached),
+                        self.printer.clone(),
                         tunnel,
                         handle,
                         outbound,

@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use chord_ca::{DevPki, DevPkiOptions, IdentityShape, IssuedRelayCertificate, pki_files};
+use chord_common::protocol::key_agreement::KeyAgreement;
 use chord_common::{
     ConnectorId, ConnectorPolicy, Grant, GrantProtocol, HttpsEndpoint, HttpsUrl, OverlayAddress,
     OverlayNetwork, PortRange, RelayName, TrustDomain,
@@ -209,6 +210,7 @@ fn relay_config(pki: &TestPki) -> LoadedRelayConfig {
         metrics_listen: None,
         signed_file: None,
         control: None,
+        print_traffic: None,
     }
 }
 
@@ -2358,5 +2360,162 @@ async fn a_port_without_a_permission_is_closed_at_once() {
 
     running.abort();
     echo.abort();
+    let _ = stop_relay.send(());
+}
+
+// ---------------------------------------------------------------------------
+// Milestone A45: nothing readable in the middle
+// ---------------------------------------------------------------------------
+
+use std::sync::Mutex;
+
+use chord_connector::encryption::{EncryptedWith, Encryption};
+use chord_relay::print_traffic::TrafficPrinter;
+
+/// Everything a relay printed, for the test that started it to search.
+#[derive(Clone, Default)]
+struct Printed(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Printed {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Printed {
+    fn contains(&self, phrase: &str) -> bool {
+        String::from_utf8_lossy(&self.0.lock().unwrap()).contains(phrase)
+    }
+}
+
+/// One end: a tunnel, and what encrypts before it.
+struct EncryptingNode {
+    tunnel: ConnectIpTunnel,
+    encryption: Encryption,
+}
+
+impl EncryptingNode {
+    /// The connector `id` at `address`, which may exchange anything with
+    /// `other`, the connector at the other address.
+    async fn start(
+        relay: HttpsEndpoint,
+        pki: &TestPki,
+        (id, address): (&str, Ip),
+        other: (&str, Ip),
+    ) -> Self {
+        let dir = pki.pki.dir().join(format!("encrypting-{id}"));
+        pki.pki
+            .issue_identity(&dir, connector(id), &IdentityShape::Valid)
+            .unwrap();
+        let mut encryption = Encryption::new(
+            connector(id),
+            development(),
+            OverlayAddress::new(address),
+            IdentityStore::new(&dir).proof().unwrap(),
+            EncryptedWith::new(),
+        )
+        .unwrap();
+        let grant = Grant::new(OverlayAddress::new(other.1), GrantProtocol::Any, vec![])
+            .unwrap()
+            .with_connector(connector(other.0));
+        let anchors =
+            TrustAnchors::from_pem(&std::fs::read(pki.path(pki_files::ROOT_CERT)).unwrap())
+                .unwrap();
+        let configuration = ConnectorConfiguration::new(
+            vec![HttpsUrl::parse("https://127.0.0.1:4433").unwrap()],
+            acme(),
+            OverlayAddress::new(address),
+            ConnectorPolicy::new(vec![grant.clone()], vec![grant]),
+            anchors,
+            RenewalOverrides::none(),
+            Vec::new(),
+        )
+        .unwrap();
+        encryption.follow(&configuration, std::time::Instant::now());
+        Self {
+            tunnel: establish_tunnel(relay, &pki.tls_for(&dir)).await.unwrap(),
+            encryption,
+        }
+    }
+
+    /// Does what a running node does until a packet for this machine arrives.
+    async fn next_delivered(&mut self) -> IpPacket {
+        let mut due = tokio::time::interval(Duration::from_millis(50));
+        loop {
+            let delivered = tokio::select! {
+                packet = self.tunnel.recv_packet() => {
+                    self.encryption.open(packet.unwrap(), std::time::Instant::now())
+                }
+                _ = due.tick() => {
+                    self.encryption.tick(std::time::Instant::now());
+                    None
+                }
+            };
+            while let Some(packet) = self.encryption.next_to_send() {
+                self.tunnel.send_packet(&packet).await.unwrap();
+            }
+            if let Some(packet) = delivered {
+                return packet;
+            }
+        }
+    }
+}
+
+/// The promise of A45, against a real relay that prints all it handles: what
+/// one connector sends another arrives, and is nowhere in what the relay had.
+/// The same phrase sent as it is does turn up, so the search is known to work.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phrase_sent_between_two_connectors_is_nowhere_in_what_the_relay_handled() {
+    const PHRASE: &str = "the phrase only two machines may read";
+    let pki = TestPki::new();
+    let printed = Printed::default();
+    let config = LoadedRelayConfig {
+        print_traffic: Some(TrafficPrinter::new(printed.clone())),
+        ..relay_config(&pki)
+    };
+    let server = RelayServer::bind(config).await.unwrap();
+    tell(&server.held_documents(), &pki, &a_and_b_bound_both_ways());
+    let (relay, stop_relay) = serve(server);
+
+    let (a, b) = ((CONNECTOR_A, NODE_A), (CONNECTOR_B, NODE_B));
+    let mut node_a = EncryptingNode::start(relay.clone(), &pki, a, b).await;
+    let mut node_b = EncryptingNode::start(relay, &pki, b, a).await;
+
+    let ping = icmp::echo_request(NODE_A, NODE_B, 7, 1, PHRASE.as_bytes());
+    let waiting = node_a
+        .encryption
+        .seal(ping.clone(), std::time::Instant::now());
+    assert_eq!(waiting, None, "it waits for a key");
+    let arrived = timeout(TEST_TIMEOUT, async {
+        tokio::select! {
+            packet = node_b.next_delivered() => packet,
+            _ = node_a.next_delivered() => panic!("nothing is sent to A"),
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(arrived, ping);
+    assert!(printed.contains("encrypted by the connectors"));
+    assert!(!printed.contains(PHRASE));
+
+    node_a.tunnel.send_packet(&ping).await.unwrap();
+    // The last message about keys can arrive after the packet it was for.
+    let readable = timeout(TEST_TIMEOUT, async {
+        loop {
+            let packet = node_b.tunnel.recv_packet().await.unwrap();
+            if !KeyAgreement::is_in(&packet) {
+                return packet;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(readable, ping);
+    assert!(printed.contains(PHRASE));
     let _ = stop_relay.send(());
 }

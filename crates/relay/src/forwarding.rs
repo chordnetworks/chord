@@ -22,6 +22,11 @@
 //!    has said it can deliver there
 //! ```
 //!
+//! What two nodes send each other to agree keys passes check 5 on any
+//! permission between them, in either direction, and what they encrypt is
+//! judged by the part of it left readable, which says what each check asks.
+//! The relay cannot read the rest, and does nothing more for it.
+//!
 //! Checks 3 to 5 are the node's [`PacketFilter`], which this task owns. The
 //! filter also has to see what is delivered *to* the node, to recognise the
 //! node's answers, and this task is the one that delivers it. So one task
@@ -64,6 +69,7 @@ use crate::documents::DocumentChange;
 use crate::masque::{ConnectIpSession, SessionEvent};
 use crate::metrics::{self, DropReason, EvictionReason, ForwardedTo};
 use crate::overlay::{Destination, Overlay, carried_routes};
+use crate::print_traffic::TrafficPrinter;
 use crate::reached::{Crossing, ReachedCounts, ReachedLedger};
 use crate::sessions::{Outgoing, SessionHandle, SessionOutbox};
 
@@ -75,6 +81,8 @@ pub struct SessionForwarder {
     overlay: Arc<Overlay>,
     ledger: Arc<ReachedLedger>,
     reached: ReachedCounts,
+    /// Shown every packet that passes the checks, if someone asked to look.
+    printer: Option<TrafficPrinter>,
     tunnel: ConnectIpSession,
     handle: SessionHandle,
     outbound: SessionOutbox,
@@ -98,6 +106,7 @@ impl SessionForwarder {
     pub fn new(
         overlay: Arc<Overlay>,
         ledger: Arc<ReachedLedger>,
+        printer: Option<TrafficPrinter>,
         tunnel: ConnectIpSession,
         handle: SessionHandle,
         outbound: SessionOutbox,
@@ -109,6 +118,7 @@ impl SessionForwarder {
             overlay,
             ledger,
             reached: ReachedCounts::default(),
+            printer,
             tunnel,
             handle,
             outbound,
@@ -296,6 +306,9 @@ impl SessionForwarder {
             }
             return Ok(());
         }
+        if let Some(printer) = &self.printer {
+            printer.print(&packet);
+        }
 
         let bytes = packet.len();
         // Only an address outside the network is reached through another
@@ -445,6 +458,9 @@ fn screen(
         });
     }
 
+    if filter.carries_key_agreement(packet) {
+        return Ok(());
+    }
     let Err(refusal) = filter.check_sent(packet, now) else {
         return Ok(());
     };

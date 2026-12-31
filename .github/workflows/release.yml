@@ -1,0 +1,47 @@
+# A release is a pushed tag: v0.1.2 publishes chord 0.1.2, once everything is
+# built from that commit and every check has passed. The tag alone names it.
+# A tag with a hyphen, such as v0.1.2-rc.1, is a trial: a pre-release, which
+# the install line does not pick up.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions: {}
+
+# One at a time, and never stopped half way by another.
+concurrency:
+  group: release
+
+jobs:
+  build:
+    name: Build
+    permissions:
+      contents: read
+    uses: ./.github/workflows/build.yml
+
+  # The only job in this repository that may write anything. It runs nothing
+  # it built: it publishes files that the jobs above made and checked.
+  publish:
+    name: Publish
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: target/public-release/built
+          merge-multiple: true
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/release/publish.sh "$GITHUB_REF_NAME"

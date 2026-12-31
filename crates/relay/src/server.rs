@@ -34,6 +34,7 @@ use crate::documents::HeldDocuments;
 use crate::expiry_warnings;
 use crate::identity::{self, RequireConnectorCertificates};
 use crate::overlay::Overlay;
+use crate::print_traffic::{self, TrafficPrinter};
 use crate::reached::ReachedLedger;
 use crate::signed_file;
 use chord_identity::verification::ConnectorTrust;
@@ -201,6 +202,9 @@ impl RelayServer {
             %control,
             "relay started"
         );
+        if self.config.print_traffic.is_some() {
+            print_traffic::warn_that_it_is_on();
+        }
         let control_session = self.config.control.clone().map(|settings| {
             tokio::spawn(control::keep_control_session(
                 settings,
@@ -245,6 +249,7 @@ impl RelayServer {
                             self.config.connector_trust.clone(),
                             Arc::clone(&self.overlay),
                             Arc::clone(&self.reached),
+                            self.config.print_traffic.clone(),
                             stopping_watch.clone(),
                         ));
                     }
@@ -307,6 +312,7 @@ async fn serve_connection(
     trust: ConnectorTrust,
     overlay: Arc<Overlay>,
     reached: Arc<ReachedLedger>,
+    printer: Option<TrafficPrinter>,
     stopping: watch::Receiver<bool>,
 ) {
     let peer = connection.peer_addr();
@@ -340,7 +346,7 @@ async fn serve_connection(
     InitialQuicConnection::<UdpSocket, DefaultMetrics>::resume(running);
 
     info!(%peer, %connector, "connector connected");
-    ConnectionHandler::new(peer, connector, controller, overlay, reached)
+    ConnectionHandler::new(peer, connector, controller, overlay, reached, printer)
         .serve(stopping)
         .await;
 }

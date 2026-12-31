@@ -26,8 +26,8 @@ use boring::asn1::Asn1Time;
 use boring::x509::X509;
 use chord_common::identity::identity_files;
 use chord_common::{ConnectorId, TrustDomain};
-use chord_identity::TrustAnchors;
 use chord_identity::verification::identity_in_own_certificate;
+use chord_identity::{OwnProof, TrustAnchors};
 
 use crate::files::{Secrecy, WriteError, create_private_dir, write_atomically};
 
@@ -86,6 +86,19 @@ impl IdentityStore {
             expires_unix_seconds: i64::from(lifetime.days) * 24 * 60 * 60
                 + i64::from(lifetime.secs),
         })
+    }
+
+    /// What proves to another connector which one this is: the private key
+    /// and the certificates it is shown with. Read afresh after a renewal.
+    pub fn proof(&self) -> Result<OwnProof, String> {
+        let read = |file: &str| {
+            std::fs::read(self.path(file)).map_err(|error| format!("cannot read {file}: {error}"))
+        };
+        OwnProof::from_pem(
+            &read(identity_files::PRIVATE_KEY)?,
+            &read(identity_files::CERTIFICATE)?,
+        )
+        .map_err(|error| format!("cannot use the private key and certificate: {error}"))
     }
 
     /// The roots this connector was given when it enrolled. They are the

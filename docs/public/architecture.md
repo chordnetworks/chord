@@ -142,10 +142,10 @@ connector or relay certificate cannot sign a document, and a document saved
 on disk is verified again each time it is read.
 
 **Where they are enforced.** The relay enforces them, on every packet. For
-each packet a connector sends, the relay first checks the source address is
-that connector's own, or one behind it that its document says it stands in
-for, then checks the packet against the sending connector's
-document (destination, protocol and port), then looks the destination up
+each packet a connector sends, encrypted or not, the relay reads its headers.
+It first checks the source address is that connector's own, or one behind it
+that its document says it stands in for, then checks the packet against the
+sending connector's document (destination, protocol and port), then looks the destination up
 only in that connector's network, or in another network a permission of its
 names. A packet no permission covers is dropped. A
 permission to be reached lets through only answers, not new connections the
@@ -154,40 +154,90 @@ same document, but the relay's check is the one that decides.
 
 ## Relay visibility
 
-A relay decrypts each hop. The QUIC connection from a connector ends at the
-relay, which has to read each packet to enforce permissions on it, and then
-encrypts it again on the connection to the destination connector.
+A relay cannot read what one connector sends another. The sending connector
+puts each packet, whole, in an envelope that only the receiving connector can
+open, and copies onto the outside the few facts the relay enforces
+permissions on. The relay reads the outside and passes the envelope on.
 
-So a relay sees, in the clear, every IP packet that crosses it: addresses,
-ports and contents. Whatever the applications on either end do not encrypt
-themselves (plain HTTP, an unencrypted database protocol) the relay can read.
-When two connectors are on different relays of one cluster, the packet
-crosses between the relays as a plain UDP datagram, neither encrypted nor
-authenticated, so any machine that can send to a relay's peer port can put
-packets onto it; the relays of a cluster must share a private network that
-nothing else can reach.
+```text
+what the relay sees                                  what only the two connectors see
+[ addresses, protocol, ports, flags ] [ envelope:    the original packet, whole ]
+```
+
+**What a relay still sees.** For every packet, its size and when it crossed,
+and these headers: the IPv4 header; for TCP the ports, sequence number and
+flags; for UDP the ports and length; for a ping its type, code, identifier
+and sequence number. For any other protocol, and for the later pieces of a
+split packet, only the IPv4 header. So a relay knows which connector talks to
+which, over what, how much and when, and not what is said. If it changes any
+of those headers, the receiving connector drops the packet.
+
+**How it is encrypted.** With WireGuard's own design, unchanged, from a
+maintained library, `gotatun-noise` by Mullvad. Each connector makes a
+WireGuard key in memory when it starts, and sends it to each connector it
+shares a permission with, signed with the private key of its certificate. The
+other side checks that the certificate comes from Chord's root through the
+connector CA, that it names the connector the signed permissions put at that
+address, and the signature. So a relay cannot stand in for either connector.
+Keys are replaced every two minutes while there is traffic.
+
+**What is not encrypted between connectors:**
+
+- **Traffic with a connector that is too old to encrypt,** or that has not
+  answered within two seconds. It is carried as it was before, readable by
+  the relay, so that connectors can be updated one at a time. `chord status`
+  names each such connector. Once a pair of connectors has encrypted, neither
+  ever sends the other anything readable again, or accepts it. Each remembers
+  this in its identity folder, under `state/`. If that is deleted, the
+  connector starts again as if the two had never encrypted. A relay that
+  drops the first messages can keep a pair that has never encrypted from
+  starting, and `chord status` shows that too. If it drops them one way only,
+  one connector stops sending readable and the other does not know to;
+  `chord status` on the first says that traffic is stopped.
+- **Traffic with the relay's own address.** A connector takes only two things
+  from there: the answer to a ping, and the notice that the relay refused a
+  packet. It drops anything else that says it is from the relay.
+- **The last step inside a network,** from a connector to a machine behind
+  it. That is as it is on the network it crosses.
+
+When two connectors are on different relays of one cluster, a packet crosses
+between the relays in a plain UDP datagram, neither encrypted nor
+authenticated again, so that link shows what a relay sees. Any machine that
+can send to a relay's peer port can put packets onto it; the relays of a
+cluster must share a private network that nothing else can reach.
 
 A relay can also, if it is compromised, deliver packets that no permission
-allows: a connector checks what it sends, not what it is given. Permissions
-are as strong as the relay enforcing them, so run your relays where you
-would run anything else that sees your traffic. On Chord Cloud, the
-relays are Chord's.
+allows between two connectors that share one: a connector checks what it
+sends, not what it is given. Once the two have encrypted, it cannot make up
+the contents of one, because an envelope opens only if the other connector
+sealed it. Permissions are as strong as the relay enforcing them.
 
-A relay cannot read what applications encrypt end to end, such as TLS
-between a browser and a server. What else it cannot do depends on who hosts
-it:
+You can look for yourself: `chord server run --print-traffic` prints every
+packet a relay of your own carries. Turn it off afterwards, because whatever
+is not encrypted is printed readable.
+
+What else a relay cannot do depends on who hosts it:
 
 - **Chord Cloud:** a relay cannot see a connector's private key, which
   never leaves the connector. It cannot sign or alter a configuration
   document, so it cannot give a connector permissions or an address the
   signer did not. Chord holds the signing keys, away from its relays, so Chord
-  itself could sign any permission or issue a certificate for any connector.
+  itself could sign any permission or issue a certificate for any connector,
+  a false one to read traffic with included.
 - **Hosting it yourself with `chord server`:** the relay runs on the machine
   that holds every signing key and that made each connector's private key. So
   whoever takes over that machine can sign any permission, and can make a
-  certificate for any connector. Guard it as you would guard those keys. A
-  relay run with `chord relay` on a machine of its own needs none of them, and
-  there it can do neither.
+  certificate for any connector, and so could read what crosses. Guard it as
+  you would guard those keys. A relay run with `chord relay` on a machine of
+  its own needs none of them, and there it can do neither.
+
+## Other people's code
+
+`gotatun-noise`, `gotatun-crypto` and `gotatun-packet`, which do the
+encryption between connectors, are under the Mozilla Public License 2.0. They
+are used unchanged, and their source is at
+<https://github.com/mullvad/gotatun>. Everything else `chord` is built with is
+listed in `Cargo.lock`.
 
 ## Not in this repository
 

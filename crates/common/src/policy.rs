@@ -36,7 +36,7 @@
 mod filter;
 mod notice;
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::net::Ipv4Addr;
 use std::ops::Range;
@@ -45,6 +45,7 @@ use std::str::FromStr;
 use ipnet::Ipv4Net;
 use thiserror::Error;
 
+use crate::identity::ConnectorId;
 use crate::ip::{OverlayAddress, OverlayNetwork};
 use crate::packet::IpProtocol;
 
@@ -99,6 +100,9 @@ pub enum PolicyError {
 
     #[error("{0} is said to be in two networks")]
     AddressInTwoNetworks(OverlayAddress),
+
+    #[error("{0} is said to be two connectors")]
+    TwoConnectorsAtOneAddress(OverlayAddress),
 
     #[error(
         "ports {local} cannot all go to port {port}: a range of ports goes to the same ports \
@@ -274,6 +278,9 @@ pub struct Grant {
     /// The network `address` is in, when it is not the connector's own: the
     /// grant crosses from one network into another. `None` within one.
     elsewhere: Option<OverlayNetwork>,
+    /// Which connector is at `address`, so that whoever is there can be made
+    /// to prove it. `None` in a policy from before policies said so.
+    connector: Option<ConnectorId>,
 }
 
 impl Grant {
@@ -316,6 +323,7 @@ impl Grant {
             protocol,
             ports,
             elsewhere: None,
+            connector: None,
         })
     }
 
@@ -326,6 +334,18 @@ impl Grant {
     pub fn elsewhere(mut self, network: OverlayNetwork) -> Self {
         self.elsewhere = Some(network);
         self
+    }
+
+    /// The same grant, saying which connector is at its address.
+    #[must_use]
+    pub fn with_connector(mut self, connector: ConnectorId) -> Self {
+        self.connector = Some(connector);
+        self
+    }
+
+    /// Which connector is at the grant's address, if the grant says.
+    pub fn connector(&self) -> Option<ConnectorId> {
+        self.connector
     }
 
     /// The network the peer is in, if it is not the connector's own.
@@ -537,6 +557,17 @@ impl ConnectorPolicy {
         &self.reachable_by.grants
     }
 
+    /// The address of every connector this one has a grant with, in either
+    /// direction, lowest first, and which connector is there, if a grant says.
+    pub fn peers(&self) -> BTreeMap<OverlayAddress, Option<ConnectorId>> {
+        let mut peers: BTreeMap<OverlayAddress, Option<ConnectorId>> = BTreeMap::new();
+        for grant in self.may_reach().iter().chain(self.reachable_by()) {
+            let connector = peers.entry(grant.address).or_default();
+            *connector = connector.or(grant.connector);
+        }
+        peers
+    }
+
     /// How close the connector comes to being allowed to open a conversation
     /// with the connector at `address`, with this protocol, on this port
     /// there.
@@ -665,7 +696,8 @@ impl ConnectorPolicy {
     /// range behind a connector is outside the network, and a range the
     /// connector may reach has one connector it is reached through.
     /// A grant into another network names a connector there, and a range
-    /// behind one of the two, and that network is apart from this one.
+    /// behind one of the two, and that network is apart from this one. No
+    /// address is said to be two connectors.
     ///
     /// A policy is worked out without knowing whose it is, so this is asked
     /// wherever the two first meet: as a document is built, and as one is
@@ -676,6 +708,7 @@ impl ConnectorPolicy {
         own: OverlayAddress,
     ) -> Result<(), PolicyError> {
         let mut networks_named: HashMap<OverlayAddress, OverlayNetwork> = HashMap::new();
+        let mut connectors_named: HashMap<OverlayAddress, ConnectorId> = HashMap::new();
         for grant in self.may_reach().iter().chain(self.reachable_by()) {
             let peers_network = match grant.elsewhere {
                 Some(other) => {
@@ -700,6 +733,11 @@ impl ConnectorPolicy {
             }
             if grant.address == own {
                 return Err(PolicyError::OwnAddress(grant.address));
+            }
+            if let Some(connector) = grant.connector
+                && *connectors_named.entry(grant.address).or_insert(connector) != connector
+            {
+                return Err(PolicyError::TwoConnectorsAtOneAddress(grant.address));
             }
             if let Some(range) = grant.behind {
                 for either in [network, peers_network] {
@@ -804,6 +842,33 @@ mod tests {
             vec![ports(port, port)],
         )
         .unwrap()
+    }
+
+    #[test]
+    fn an_address_with_two_connectors_is_refused() {
+        let named = |last: char| {
+            let id = format!("00000000-0000-4000-8000-00000000000{last}");
+            ConnectorId::parse(&id).unwrap()
+        };
+        let policy = |second| {
+            ConnectorPolicy::new(
+                vec![tcp(3, 5432).with_connector(named('a')), tcp(4, 22)],
+                vec![second],
+            )
+        };
+
+        let agreeing = policy(tcp(3, 80).with_connector(named('a')));
+        assert_eq!(agreeing.check_for(acme(), address(2)), Ok(()));
+        assert_eq!(
+            agreeing.peers().into_iter().collect::<Vec<_>>(),
+            [(address(3), Some(named('a'))), (address(4), None)]
+        );
+
+        let disagreeing = policy(tcp(3, 80).with_connector(named('b')));
+        assert_eq!(
+            disagreeing.check_for(acme(), address(2)),
+            Err(PolicyError::TwoConnectorsAtOneAddress(address(3)))
+        );
     }
 
     #[test]

@@ -14,6 +14,7 @@ pub mod client;
 pub mod config;
 pub mod control;
 pub mod desired_state;
+pub mod encryption;
 pub mod enroll;
 pub mod expiry;
 mod files;

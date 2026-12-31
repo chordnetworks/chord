@@ -1,0 +1,15 @@
+Chord
+
+Chord is licensed under the Apache License, Version 2.0. See LICENSE.
+
+The chord program is built with three packages that are under the Mozilla
+Public License, Version 2.0 (https://www.mozilla.org/MPL/2.0/), and are used
+as published, unchanged:
+
+    gotatun-noise  0.1.0    https://crates.io/crates/gotatun-noise
+    gotatun-crypto 0.1.0    https://crates.io/crates/gotatun-crypto
+    gotatun-packet 0.1.0    https://crates.io/crates/gotatun-packet
+
+Their source is at https://github.com/mullvad/gotatun, and each address above
+offers the source of the exact version used. That licence covers those
+packages' own files, and nothing else in Chord.

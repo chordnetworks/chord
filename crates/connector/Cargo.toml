@@ -33,6 +33,9 @@ tonic.workspace = true
 serde_json.workspace = true
 smoltcp.workspace = true
 socket2.workspace = true
+gotatun-noise.workspace = true
+gotatun-crypto.workspace = true
+gotatun-packet.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc.workspace = true

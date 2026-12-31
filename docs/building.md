@@ -10,12 +10,18 @@ The first build takes several minutes. It writes one file, `bin/chord`, which
 runs on any Linux with the same kind of processor as yours. It needs nothing else
 installed.
 
+What you build is not a release, and its number does not say so. Releases take
+their number from their tag. A build of your own says the number in `Cargo.toml`,
+which can be an older one, then what it was built from: `chord version` prints
+`chord 0.1.1+unknown` from Docker, and `chord 0.1.1+` and your commit from
+`cargo build`. The commit is the part to trust.
+
 ## Try what you built
 
 Put it in an image of its own:
 
 ```bash
-printf 'FROM debian:12-slim\nCOPY chord /usr/local/bin/chord\nENTRYPOINT ["chord"]\n' | docker build -t chord:mine -f - bin
+docker buildx build --target image --load --tag chord:mine .
 ```
 
 Then follow [Try it with Docker](try-it.md), with one change: make its first

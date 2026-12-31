@@ -26,7 +26,7 @@ use bytes::Bytes;
 use chord_common::error::TransportError;
 use chord_common::interface::NetworkInterface;
 use chord_common::ip::OverlayAddress;
-use chord_common::packet::{IpPacket, OVERLAY_MTU};
+use chord_common::packet::{INTERFACE_MTU, IpPacket};
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::ChecksumCapabilities;
 use smoltcp::phy::{self, DeviceCapabilities, Medium};
@@ -531,7 +531,7 @@ impl phy::Device for PacketQueues {
     fn capabilities(&self) -> DeviceCapabilities {
         let mut capabilities = DeviceCapabilities::default();
         capabilities.medium = Medium::Ip;
-        capabilities.max_transmission_unit = OVERLAY_MTU;
+        capabilities.max_transmission_unit = INTERFACE_MTU;
         capabilities
     }
 }

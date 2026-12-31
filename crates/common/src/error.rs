@@ -89,6 +89,9 @@ pub enum ProtocolError {
 
     #[error("the relay does not know this connector (it answered 403)")]
     UnknownConnector,
+
+    #[error("a key-agreement message is not valid: {0}")]
+    InvalidKeyAgreement(&'static str),
 }
 
 /// A failure of the underlying QUIC/HTTP/3 transport or the local network

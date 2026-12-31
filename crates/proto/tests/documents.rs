@@ -919,6 +919,7 @@ fn a_document_whose_policy_cannot_be_enforced_is_refused_as_invalid() {
             .collect(),
         range: String::new(),
         network: None,
+        connector_id: String::new(),
     };
     let tcp = i32::from(Wire::Tcp);
     let unenforceable = [
@@ -955,6 +956,13 @@ fn a_document_whose_policy_cannot_be_enforced_is_refused_as_invalid() {
         (
             grant("100.96.0.2", tcp, vec![(80, 80)]),
             "the connector's own address",
+        ),
+        (
+            WireGrant {
+                connector_id: "db-1".to_owned(),
+                ..grant("100.96.0.3", tcp, vec![(80, 80)])
+            },
+            "a name where a connector's id belongs",
         ),
     ];
 

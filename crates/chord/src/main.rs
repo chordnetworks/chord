@@ -165,9 +165,8 @@ mod tests {
     fn the_version_names_the_build() {
         let version = Chord::command().get_version().map(str::to_owned);
         assert_eq!(version.as_deref(), Some(AGENT_VERSION));
-        let build = AGENT_VERSION
-            .strip_prefix(concat!(env!("CARGO_PKG_VERSION"), "+"))
-            .unwrap();
+        let (number, build) = AGENT_VERSION.split_once('+').unwrap();
+        assert_ne!(number, "");
         assert_ne!(build, "");
     }
 

@@ -16,7 +16,7 @@ account to make, and nothing contacts Chord.
 Paste this into a terminal, and use the same terminal to the end.
 
 ```bash
-IMAGE=localhost:5050/chord:0.1.0
+IMAGE=ghcr.io/chordnetworks/chord:latest
 
 chord() { docker run --rm -v chord-try-server:/var/lib/chord "$IMAGE" "$@"; }
 
@@ -33,9 +33,10 @@ connect() {
 chord version
 ```
 
-> Until the image is published at `ghcr.io/chordnetworks/chord`,
-> `localhost:5050` is a registry on the computer that made the release, and
-> this page works only there.
+`latest` is the newest release. If you have tried Chord before, run
+`docker pull "$IMAGE"` to be sure you have it. To stay on one release, put its
+number in place of `latest`, as in `chord:0.1.1`. They are all on the
+[releases page](https://github.com/chordnetworks/chord/releases).
 
 You now have two commands. `chord` is the real program, run in a container that
 stands for your server. `connect` puts a machine on Chord and, run again, gives

@@ -255,9 +255,10 @@ Findings from reading quiche 0.29.3 and tokio-quiche 0.19.1.
   answered with 200.
 - The agent's `send_packet` does not learn whether quiche dropped a
   datagram for being too large; tokio-quiche discards oversized datagrams
-  silently. `OVERLAY_MTU` (1280) keeps packets under the limit and is the
-  MTU of `chord0`, so the kernel fragments or rejects anything larger
-  before it reaches the tunnel.
+  silently. `OVERLAY_MTU` (1280) keeps packets under the limit. The MTU of
+  `chord0` is 1208, which leaves room for what encrypting a packet adds, so
+  the kernel fragments or rejects anything larger before it reaches the
+  tunnel.
 - The `NewFlow` inbound channel is bounded; its size and behaviour under a
   flood of packets need measuring in Milestone 4.
 - Resolved in Milestone 1, reworked in Milestone 9: the agent takes

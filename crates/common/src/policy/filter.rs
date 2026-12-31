@@ -40,6 +40,7 @@ use super::{AtDestination, ConnectorPolicy, Coverage};
 use crate::icmp::IcmpMessage;
 use crate::ip::{OverlayAddress, OverlayNetwork};
 use crate::packet::{IpPacket, IpProtocol, Transport};
+use crate::protocol::key_agreement::KeyAgreement;
 
 /// How long a conversation that marks neither its start nor its end is
 /// remembered after its last packet, in either direction. Long enough for an
@@ -174,6 +175,24 @@ impl PacketFilter {
         }
     }
 
+    /// Whether `packet`, which the connector sent, is a message agreeing keys
+    /// with another connector that it shares a permission with, whichever of
+    /// the two may reach the other. Such a message needs no permission of its
+    /// own: without it, nothing the two are permitted to send could be
+    /// encrypted.
+    ///
+    /// Only the relay asks. What a program on the machine sends on the same
+    /// protocol number is judged by [`Self::check_sent`] like any packet, on
+    /// the machine itself. That the source is the connector's own address, or
+    /// one behind it, is for the caller to have checked.
+    pub fn carries_key_agreement(&self, packet: &IpPacket) -> bool {
+        KeyAgreement::is_in(packet)
+            && self.network.contains(OverlayAddress::new(packet.source()))
+            && self
+                .policy
+                .has_a_grant_with(OverlayAddress::new(packet.destination()))
+    }
+
     /// Told each packet delivered to the connector, so that its answer can
     /// be recognised when the connector sends it.
     ///
@@ -181,6 +200,9 @@ impl PacketFilter {
     /// what it was allowed to reach. Anything else delivered here is an
     /// answer to something the connector itself sent, and is not remembered.
     pub fn note_delivered(&mut self, packet: &IpPacket, now: Instant) {
+        if KeyAgreement::is_in(packet) {
+            return;
+        }
         let caller = OverlayAddress::new(packet.source());
         let Ok(transport) = packet.transport() else {
             return;
@@ -453,6 +475,7 @@ mod tests {
     use super::*;
     use crate::icmp;
     use crate::policy::{Grant, GrantProtocol, PortRange};
+    use crate::protocol::key_agreement::KEY_AGREEMENT_PROTOCOL;
 
     const WEB: Ipv4Addr = Ipv4Addr::new(100, 96, 0, 2);
     const DB: Ipv4Addr = Ipv4Addr::new(100, 96, 0, 3);
@@ -746,6 +769,69 @@ mod tests {
         db.note_delivered(&udp(WEB, 40_000, DB, 53), now);
         now += most_of_a_lifetime;
         assert_eq!(db.check_sent(&udp(DB, 53, WEB, 40_000), now), Ok(()));
+    }
+
+    /// Agreeing keys needs a permission between the two connectors and asks
+    /// no more of it. It is for the connectors themselves, never for a host
+    /// behind one, and it opens the way for nothing else.
+    #[test]
+    fn key_agreement_passes_only_between_connectors_with_a_permission() {
+        let hello = |source, destination| {
+            ipv4(
+                source,
+                destination,
+                KEY_AGREEMENT_PROTOCOL.into(),
+                0,
+                b"hello",
+            )
+        };
+        let (mut web, mut db) = bound(GrantProtocol::Tcp, &[(5432, 5432)]);
+        assert!(web.carries_key_agreement(&hello(WEB, DB)));
+        assert!(db.carries_key_agreement(&hello(DB, WEB)), "the other way");
+        assert!(!web.carries_key_agreement(&hello(WEB, BYSTANDER)));
+        assert!(!web.carries_key_agreement(&ping(WEB, DB, 1)));
+        let an_envelope = hello(WEB, DB).envelope(b"sealed").unwrap();
+        assert!(
+            !web.carries_key_agreement(&an_envelope),
+            "an envelope is judged by the grants"
+        );
+
+        let host = Ipv4Addr::new(10, 0, 5, 20);
+        let behind = Grant::behind(
+            OverlayAddress::new(DB),
+            "10.0.5.0/24".parse().unwrap(),
+            GrantProtocol::Any,
+            vec![],
+        )
+        .unwrap();
+        let web_past_db = filter(vec![behind], vec![]);
+        assert!(web_past_db.carries_key_agreement(&hello(WEB, DB)));
+        assert!(!web_past_db.carries_key_agreement(&hello(WEB, host)));
+        let behind = Grant::behind(
+            OverlayAddress::new(WEB),
+            "10.0.5.0/24".parse().unwrap(),
+            GrantProtocol::Any,
+            vec![],
+        )
+        .unwrap();
+        let db_fronting = filter(vec![], vec![behind]);
+        assert!(db_fronting.carries_key_agreement(&hello(DB, WEB)));
+        assert!(!db_fronting.carries_key_agreement(&hello(host, WEB)));
+
+        // A program on the machine is still held to the grants, and a hello
+        // delivered is no conversation for it to answer.
+        let now = start();
+        assert_eq!(
+            web.check_sent(&hello(WEB, DB), now),
+            Err(Refusal::ProtocolNotPermitted)
+        );
+        let (_, mut db_any) = bound(GrantProtocol::Any, &[]);
+        db_any.note_delivered(&hello(WEB, DB), now);
+        assert_eq!(
+            db_any.check_sent(&hello(DB, WEB), now),
+            Err(Refusal::NoConversation)
+        );
+        assert_eq!(db.check_sent(&hello(DB, WEB), now), Err(Refusal::NoBinding));
     }
 
     /// A newer policy takes effect at once, and what is remembered survives

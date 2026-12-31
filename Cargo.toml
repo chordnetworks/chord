@@ -6,7 +6,7 @@ exclude = ["vendor/datagram-socket"]
 [workspace.package]
 version = "0.1.1"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.95"
 license = "Apache-2.0"
 
 [workspace.dependencies]
@@ -60,6 +60,11 @@ metrics-util = { version = "0.20", default-features = false, features = ["debugg
 # answers packets itself, so no network device and no privileges are needed.
 smoltcp = { version = "0.12", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "socket-icmp", "socket-tcp"] }
 socket2 = "0.6"
+# WireGuard's protocol, with no sockets of its own: what two connectors
+# encrypt to each other with. `ring` is already in the build.
+gotatun-noise = { version = "0.1", default-features = false, features = ["ring"] }
+gotatun-crypto = { version = "0.1", default-features = false, features = ["ring"] }
+gotatun-packet = "0.1"
 
 [workspace.lints.rust]
 unsafe_code = "warn"
@@ -76,6 +81,10 @@ panic = "warn"
 module_name_repetitions = "allow"
 must_use_candidate = "allow"
 missing_errors_doc = "allow"
+# Off since 30 December 2026 (milestone A45), when rust-version became 1.95 and
+# clippy began asking for `from_mins(5)` in 42 places nobody was changing.
+# Whether to rewrite them is still to be decided.
+duration_suboptimal_units = "allow"
 
 # tokio-quiche's datagram-socket does not compile on musl, which the static
 # `chord` binary needs; see vendor/datagram-socket/README.md.

@@ -53,6 +53,12 @@
 //! delivers is noted first, so the machine's answers are recognised. A newer
 //! configuration's policy is followed at once.
 //!
+//! **Encryption.** What that check lets go to another connector is encrypted
+//! before it goes into the tunnel, and what the tunnel delivers is opened
+//! before anything else looks at it ([`Encryption`]), so a relay carries what
+//! it cannot read. The keys belong to the two connectors and outlive a tunnel;
+//! a new tunnel only has new ones agreed.
+//!
 //! **What is behind it.** When a binding lets another machine reach a range
 //! on this machine's local network, the node sets the machine up to pass that
 //! traffic on ([`Fronting`]), and only then offers the range to its relay,
@@ -86,10 +92,11 @@ use crate::config::{ConfigurationSource, ConnectorMode, ResolvedAgentConfig, Uni
 use crate::control::{ControlSettings, keep_control_session};
 use crate::desired_state::ConfigurationKeeper;
 use crate::desired_state::ConfigurationWatch;
+use crate::encryption::Encryption;
 use crate::enroll::{EnrollError, EnrollmentRequest, enroll};
 use crate::expiry;
 use crate::fronting::Fronting;
-use crate::identity::IdentityStore;
+use crate::identity::{IdentityStore, OwnCertificate};
 use crate::identity_secret::SecretError;
 use crate::local_policy::{LocalPolicy, Outgoing};
 use crate::masque::{ConnectIpTunnel, TunnelEvent};
@@ -99,7 +106,7 @@ use crate::relays::{OpenError, OpenedTunnel, RelayChoice, open_tunnel};
 use crate::renewal::{RenewalSettings, keep_renewed};
 use crate::routes::RouteSet;
 use crate::signed_file;
-use crate::state::StateStore;
+use crate::state::{StateError, StateStore};
 use crate::tun::{TunConfig, TunInterface};
 use crate::uninstall::remove_everything;
 use crate::user_space::{SharedStack, UserSpaceInterface};
@@ -115,6 +122,9 @@ const ROUTE_TIMEOUT: Duration = Duration::from_secs(2);
 /// a warning. One just added is known within moments: a relay looks at its
 /// signed file every two seconds.
 const RELAY_LEARNS_WITHIN: Duration = Duration::from_secs(5);
+
+/// How often encryption is asked whether it has something to say again.
+const ENCRYPTION_INTERVAL: Duration = Duration::from_millis(250);
 
 const RECONNECT_INITIAL_DELAY: Duration = Duration::from_secs(1);
 const RECONNECT_MAX_DELAY: Duration = Duration::from_secs(30);
@@ -176,6 +186,15 @@ pub enum NodeError {
     #[error("cannot use this connector's identity: {0}")]
     Identity(String),
 
+    /// Which connectors this one has encrypted with is saved, and cannot be
+    /// read. Going on could send one of them something readable.
+    #[error(
+        "cannot tell which connectors this one has encrypted with, so it does not start: {0}. \
+         Put the file back, or delete it to begin again, after which traffic with a connector \
+         that does not answer can go readable"
+    )]
+    EncryptedWith(StateError),
+
     /// Running from a signed file, there is no document for this connector
     /// in it, or its document was refused.
     #[error("cannot run from the signed file: {0}")]
@@ -198,7 +217,19 @@ pub struct OverlayNode {
     routes: Option<RouteSet>,
     /// What this machine may send, by its own copy of its policy.
     local_policy: LocalPolicy,
-    /// The configuration in force, for what it says is behind this machine.
+    /// What makes packets between this machine and other connectors readable
+    /// to nobody else.
+    encryption: Encryption,
+    encryption_due: tokio::time::Interval,
+    /// Changes when the certificate this connector proves itself with does.
+    renewed: watch::Receiver<()>,
+    /// Told each time what is saved about the connectors this one has
+    /// encrypted with changes.
+    encrypted_with_changed: watch::Sender<()>,
+    /// Whether the last try to save that failed.
+    encrypted_with_unsaved: bool,
+    /// The configuration in force, for what it says about other connectors and
+    /// about what is behind this machine.
     configuration: ConfigurationWatch,
     /// What this machine is set up to pass on to. None in proxy mode, which
     /// cannot pass anything on.
@@ -304,7 +335,7 @@ impl OverlayNode {
         let mut keeper = ConfigurationKeeper::load(
             StateStore::beside_identity(&config.identity_dir),
             certificate.connector,
-            certificate.trust_domain,
+            certificate.trust_domain.clone(),
             identity.trust_bundle().map_err(NodeError::Identity)?,
         );
         let mut relays = RelayChoice::new(config.relay_override.clone(), keeper.watch());
@@ -313,34 +344,27 @@ impl OverlayNode {
         let (status, status_watch) = watch::channel(TunnelStatus::default());
         let (told_removed, removed) = watch::channel(false);
         let (renewed, identity_changed) = watch::channel(());
+        let (encrypted_with_changed, encrypted_with) = watch::channel(());
         let mut background = match &config.source {
-            ConfigurationSource::ControlPlane(url) => BackgroundTasks(vec![
-                tokio::spawn(keep_renewed(
-                    RenewalSettings {
-                        control: url.clone(),
-                        tls: config.tls.clone(),
-                    },
-                    identity.clone(),
-                    keeper.watch(),
-                    renewed,
-                )),
-                tokio::spawn(keep_control_session(
-                    ControlSettings {
-                        url: url.clone(),
-                        tls: config.tls.clone(),
-                        identity,
-                    },
-                    keeper,
-                    status_watch,
-                    told_removed,
-                )),
-            ]),
+            ConfigurationSource::ControlPlane(url) => {
+                let settings = ControlSettings {
+                    url: url.clone(),
+                    tls: config.tls.clone(),
+                    identity,
+                };
+                control_plane_tasks(settings, keeper, renewed, status_watch, told_removed)
+            }
             ConfigurationSource::SignedFile(path) => {
                 apply_signed_file(&mut keeper, path, certificate.connector)?;
                 signed_file_tasks(path, identity, keeper, told_removed)
             }
         };
-        keep_identity_copied(&config, identity_changed, &mut background);
+        keep_identity_copied(
+            &config,
+            identity_changed.clone(),
+            encrypted_with,
+            &mut background,
+        );
 
         let saved_address = configuration
             .borrow()
@@ -379,6 +403,7 @@ impl OverlayNode {
                 .apply_advertised(&kernel_prefixes(&advertised), network)
                 .await?;
         }
+        let encryption = start_encryption(&config.identity_dir, certificate, address)?;
         let mut node = Self {
             config,
             address,
@@ -387,13 +412,18 @@ impl OverlayNode {
             interface,
             routes,
             local_policy: LocalPolicy::new(address, policy_configuration),
+            encryption,
+            encryption_due: ticking_every(ENCRYPTION_INTERVAL),
+            renewed: identity_changed,
+            encrypted_with_changed,
+            encrypted_with_unsaved: false,
             configuration,
             fronting,
             ports,
             offered: Vec::new(),
             status,
             moving: None,
-            move_retry: move_retry_interval(),
+            move_retry: ticking_every(MOVE_RETRY_INTERVAL),
             removed,
             _background: background,
         };
@@ -433,6 +463,7 @@ impl OverlayNode {
             match self.reconnect(&mut backoff).await {
                 Ok(connection) => {
                     self.connection = connection;
+                    self.encryption.start_again(Instant::now());
                     if let Err(error) = self.accept_assigned_address() {
                         outcome = Err(error);
                         break;
@@ -501,7 +532,7 @@ impl OverlayNode {
                     match self.local_policy.check_outgoing(&packet, Instant::now()) {
                         Outgoing::Send => {
                             debug!(?packet, "kernel -> tunnel");
-                            if let Err(error) = self.connection.tunnel.send_packet(&packet).await {
+                            if let Err(error) = self.send_encrypted(packet).await {
                                 return Stop::TunnelLost(error);
                             }
                         }
@@ -537,10 +568,84 @@ impl OverlayNode {
                     self.report_connected();
                     self.start_move_if_needed();
                 }
+                _ = self.encryption_due.tick() => {
+                    self.encryption.tick(Instant::now());
+                    if self.encrypted_with_unsaved {
+                        self.save_who_encrypts();
+                    }
+                    if let Err(error) = self.send_what_encryption_has().await {
+                        return Stop::TunnelLost(error);
+                    }
+                }
+                // Nothing more comes once renewal has stopped, as when this
+                // connector runs from a signed file.
+                Ok(()) = self.renewed.changed() => self.prove_with_the_renewed_certificate(),
                 _ = self.move_retry.tick(), if self.wants_move() => self.start_move_if_needed(),
                 opened = join_move(&mut self.moving), if self.moving.is_some() => {
                     self.finish_move(opened).await;
                 }
+            }
+        }
+    }
+
+    /// Sends a packet of this machine's as whoever it is for may have it, or
+    /// what must be sent before it can go.
+    async fn send_encrypted(&mut self, packet: IpPacket) -> Result<(), TransportError> {
+        if let Some(packet) = self.encryption.seal(packet, Instant::now()) {
+            return self.connection.tunnel.send_packet(&packet).await;
+        }
+        self.send_what_encryption_has().await
+    }
+
+    async fn send_what_encryption_has(&mut self) -> Result<(), TransportError> {
+        while let Some(packet) = self.encryption.next_to_send() {
+            self.connection.tunnel.send_packet(&packet).await?;
+        }
+        Ok(())
+    }
+
+    /// Hands the machine what a packet from the tunnel holds for it, and
+    /// sends any answer encryption has.
+    async fn receive_encrypted(&mut self, packet: IpPacket) -> Result<(), TransportError> {
+        let now = Instant::now();
+        if let Some(packet) = self.encryption.open(packet, now) {
+            self.local_policy.note_incoming(&packet, now);
+            self.deliver_to_kernel(&packet).await;
+        }
+        self.remember_who_encrypts();
+        self.send_what_encryption_has().await
+    }
+
+    /// Keeps on disk which connectors this one has encrypted with, if there is
+    /// another, so that none is ever talked to readable after a restart.
+    fn remember_who_encrypts(&mut self) {
+        if self.encryption.encrypted_with_if_changed().is_some() {
+            self.save_who_encrypts();
+        }
+    }
+
+    /// One failure is said once, and tried again each time encryption is due.
+    fn save_who_encrypts(&mut self) {
+        let state = StateStore::beside_identity(&self.config.identity_dir);
+        match state.save_encrypted(self.encryption.encrypted_with()) {
+            Ok(()) => {
+                self.encrypted_with_unsaved = false;
+                self.encrypted_with_changed.send_replace(());
+            }
+            Err(error) => {
+                if !self.encrypted_with_unsaved {
+                    warn!(%error, "could not save which connectors this one encrypts with; it knows until it restarts, and keeps trying");
+                }
+                self.encrypted_with_unsaved = true;
+            }
+        }
+    }
+
+    fn prove_with_the_renewed_certificate(&mut self) {
+        match IdentityStore::new(&self.config.identity_dir).proof() {
+            Ok(proof) => self.encryption.prove_with(proof, Instant::now()),
+            Err(error) => {
+                warn!(%error, "cannot show other connectors the renewed certificate; still showing the one before it");
             }
         }
     }
@@ -592,6 +697,7 @@ impl OverlayNode {
 
         let previous = std::mem::replace(&mut self.connection, opened);
         info!(from = %previous.relay, to = %self.connection.relay, "moved relays");
+        self.encryption.start_again(Instant::now());
         close_quietly(previous.tunnel).await;
         self.report_connected();
         if let Err(error) = self.offer_again().await {
@@ -601,9 +707,13 @@ impl OverlayNode {
     }
 
     /// Puts in place what the configuration in force says about this
-    /// machine: its ports, and the ranges behind it. An error is the tunnel
-    /// failing.
+    /// machine: whom it encrypts with, its ports, and the ranges behind it. An
+    /// error is the tunnel failing.
     async fn follow_configuration(&mut self) -> Result<(), TransportError> {
+        if let Some(configuration) = self.configuration.borrow().as_ref() {
+            self.encryption.follow(configuration, Instant::now());
+        }
+        self.remember_who_encrypts();
         self.follow_ports().await;
         self.front_what_is_behind().await
     }
@@ -680,9 +790,10 @@ impl OverlayNode {
         match event {
             TunnelEvent::Packet(packet) => {
                 debug!(?packet, "tunnel -> kernel");
-                self.local_policy.note_incoming(&packet, Instant::now());
-                self.deliver_to_kernel(&packet).await;
-                None
+                self.receive_encrypted(packet)
+                    .await
+                    .err()
+                    .map(Stop::TunnelLost)
             }
             TunnelEvent::AddressAssigned(assigned) if assigned == self.address => {
                 debug!(%assigned, "relay repeated this node's address assignment");
@@ -846,13 +957,10 @@ async fn asked_to_stop(removed: &mut watch::Receiver<bool>) -> Stop {
     }
 }
 
-/// Ticks every `MOVE_RETRY_INTERVAL`, starting one interval from now; a tick
-/// missed while busy is not made up.
-fn move_retry_interval() -> tokio::time::Interval {
-    let mut interval = tokio::time::interval_at(
-        tokio::time::Instant::now() + MOVE_RETRY_INTERVAL,
-        MOVE_RETRY_INTERVAL,
-    );
+/// Ticks every `period`, starting one period from now; a tick missed while
+/// busy is not made up.
+fn ticking_every(period: Duration) -> tokio::time::Interval {
+    let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     interval
 }
@@ -873,17 +981,19 @@ pub(crate) async fn restore_identity(
 }
 
 /// On Kubernetes, copies the identity into its secret now and after each
-/// renewal, for as long as the node runs.
+/// renewal, and which connectors it has encrypted with, for as long as the
+/// node runs.
 fn keep_identity_copied(
     config: &ResolvedAgentConfig,
     renewed: watch::Receiver<()>,
+    encrypted: watch::Receiver<()>,
     background: &mut BackgroundTasks,
 ) {
     if let Some(secret) = config.identity_secret.clone() {
         let store = IdentityStore::new(&config.identity_dir);
         background
             .0
-            .push(tokio::spawn(secret.keep_copied(store, renewed)));
+            .push(tokio::spawn(secret.keep_copied(store, renewed, encrypted)));
     }
 }
 
@@ -1046,6 +1156,50 @@ fn apply_signed_file(
             path.display()
         ))),
     }
+}
+
+/// What runs beside a node a control plane tells: the renewal of its
+/// certificate, which says so on `renewed`, and the control session.
+fn control_plane_tasks(
+    settings: ControlSettings,
+    keeper: ConfigurationKeeper,
+    renewed: watch::Sender<()>,
+    status: watch::Receiver<TunnelStatus>,
+    told_removed: watch::Sender<bool>,
+) -> BackgroundTasks {
+    let renewal = RenewalSettings {
+        control: settings.url.clone(),
+        tls: settings.tls.clone(),
+    };
+    let identity = settings.identity.clone();
+    BackgroundTasks(vec![
+        tokio::spawn(keep_renewed(renewal, identity, keeper.watch(), renewed)),
+        tokio::spawn(keep_control_session(settings, keeper, status, told_removed)),
+    ])
+}
+
+/// What encrypts for the connector `certificate` names, at `address`. It
+/// knows from `identity_dir` whom it has encrypted with before, and does not
+/// start if that cannot be read.
+fn start_encryption(
+    identity_dir: &Path,
+    certificate: OwnCertificate,
+    address: OverlayAddress,
+) -> Result<Encryption, NodeError> {
+    let proof = IdentityStore::new(identity_dir)
+        .proof()
+        .map_err(NodeError::Identity)?;
+    let encrypted_with = StateStore::beside_identity(identity_dir)
+        .load_encrypted()
+        .map_err(NodeError::EncryptedWith)?;
+    Encryption::new(
+        certificate.connector,
+        certificate.trust_domain,
+        address,
+        proof,
+        encrypted_with,
+    )
+    .map_err(|error| NodeError::Identity(format!("cannot make a key to encrypt with: {error}")))
 }
 
 /// What runs beside a node started from the signed file at `path`.

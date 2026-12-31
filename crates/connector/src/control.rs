@@ -48,11 +48,7 @@ use crate::tls::ClientTls;
 /// `0.1.0+3f9c2ab1c4de`. The gateway compares only the number before the
 /// `+` with its minimum; the build part tells builds of one version apart,
 /// and is stamped by `build.rs`.
-pub const AGENT_VERSION: &str = concat!(
-    env!("CARGO_PKG_VERSION"),
-    "+",
-    env!("CHORD_CONNECTOR_BUILD")
-);
+pub const AGENT_VERSION: &str = env!("CHORD_CONNECTOR_VERSION");
 
 /// How long the gateway has to answer a hello.
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);

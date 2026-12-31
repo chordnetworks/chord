@@ -120,7 +120,13 @@ enum Action {
     },
 
     /// Start the relay from the folder `init` set up.
-    Run,
+    Run {
+        /// Print every packet the relay carries, to see for yourself what it
+        /// can read. Everything not encrypted is printed as it is, passwords
+        /// included. For a moment's look, never left on.
+        #[arg(long)]
+        print_traffic: bool,
+    },
 
     /// Add a connector; with --ssh, set it up on its machine too
     ///
@@ -262,7 +268,7 @@ pub async fn run(args: Vec<OsString>) -> Result<()> {
             print!("{}", init(&command.dir, &address)?);
             Ok(())
         }
-        Action::Run => run_relay(&command.dir).await,
+        Action::Run { print_traffic } => run_relay(&command.dir, print_traffic).await,
         Action::Add {
             name,
             ssh: None,
@@ -396,11 +402,11 @@ pub fn init(dir: &Path, address: &str) -> Result<String> {
 }
 
 /// Starts the relay from the files `init` wrote, until it is asked to stop.
-async fn run_relay(dir: &Path) -> Result<()> {
+async fn run_relay(dir: &Path, print_traffic: bool) -> Result<()> {
     if !dir.join(pki_files::ROOT_CERT).exists() {
         return Err(not_set_up(dir));
     }
-    chord_relay::cli::run(relay_args(dir)?).await
+    chord_relay::cli::run(relay_args(dir, print_traffic)?).await
 }
 
 /// Adds the connector `name` to the folder `init` set up, and returns what
@@ -1653,13 +1659,13 @@ fn relay_url(dir: &Path) -> Result<HttpsUrl> {
         .with_context(|| format!("the relay's address in {}", path.display()))
 }
 
-/// `chord relay run`'s five paths, from the folder. Every other flag keeps
-/// its default and its `CHORD_RELAY_…` variable, so the relay listens where
-/// it always does.
-fn relay_args(dir: &Path) -> Result<Vec<OsString>> {
+/// `chord relay run`'s five paths, from the folder, and whether to print the
+/// traffic. Every other flag keeps its default and its `CHORD_RELAY_…`
+/// variable, so the relay listens where it always does.
+fn relay_args(dir: &Path, print_traffic: bool) -> Result<Vec<OsString>> {
     let relay = RelayName::parse(RELAY_NAME)?;
     let path = |file: &str| dir.join(file).into_os_string();
-    Ok(vec![
+    let mut args = vec![
         "run".into(),
         "--cert".into(),
         path(&pki_files::relay_cert(&relay)),
@@ -1671,7 +1677,11 @@ fn relay_args(dir: &Path) -> Result<Vec<OsString>> {
         path(pki_files::ROOT_CERT),
         "--configuration".into(),
         path(SIGNED_FILE),
-    ])
+    ];
+    if print_traffic {
+        args.push("--print-traffic".into());
+    }
+    Ok(args)
 }
 
 /// Set up means it can sign, or has a permissions file to lose. A
@@ -1930,16 +1940,19 @@ mod tests {
             &Remote::new,
         )
         .unwrap();
-        let args = relay_args(&dir).unwrap();
-        assert_eq!(args[0], "run");
-        let relay = Relay::try_parse_from(
-            std::iter::once(OsString::from("chord relay run")).chain(args.into_iter().skip(1)),
-        )
-        .unwrap();
+        for print_traffic in [false, true] {
+            let args = relay_args(&dir, print_traffic).unwrap();
+            assert_eq!(args[0], "run");
+            let relay = Relay::try_parse_from(
+                std::iter::once(OsString::from("chord relay run")).chain(args.into_iter().skip(1)),
+            )
+            .unwrap();
 
-        let loaded = relay.config.load().unwrap();
-        assert!(loaded.signed_file.is_some());
-        assert!(loaded.control.is_none());
+            let loaded = relay.config.load().unwrap();
+            assert!(loaded.signed_file.is_some());
+            assert!(loaded.control.is_none());
+            assert_eq!(loaded.print_traffic.is_some(), print_traffic);
+        }
     }
 
     #[test]

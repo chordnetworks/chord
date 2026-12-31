@@ -23,6 +23,7 @@ pub mod ipam;
 pub mod masque;
 pub mod metrics;
 pub mod overlay;
+pub mod print_traffic;
 pub mod reached;
 pub mod routing;
 pub mod server;

@@ -18,7 +18,7 @@
 use std::net::Ipv4Addr;
 
 use chord_common::{
-    ConnectorPolicy, Grant, GrantProtocol, HttpsUrl, OverlayAddress, OverlayNetwork,
+    ConnectorId, ConnectorPolicy, Grant, GrantProtocol, HttpsUrl, OverlayAddress, OverlayNetwork,
     OverlayNetworkError, PolicyError, Port, PortRange,
 };
 use chord_identity::{AnchorError, TrustAnchors};
@@ -67,6 +67,9 @@ pub enum ConfigurationError {
 
     #[error("{0:?} is not an IPv4 range")]
     BadRange(String),
+
+    #[error("a grant names {0:?}, which is not a connector's id")]
+    BadConnector(String),
 
     #[error("trust anchors unusable: {0}")]
     BadTrustAnchors(#[from] AnchorError),
@@ -306,6 +309,10 @@ fn grant_to_wire(grant: &Grant) -> v1::Grant {
             id: network.id().to_string(),
             range: network.range().to_string(),
         }),
+        connector_id: grant
+            .connector()
+            .map(|connector| connector.to_string())
+            .unwrap_or_default(),
     }
 }
 
@@ -353,9 +360,17 @@ fn grant_from_wire(wire: v1::Grant) -> Result<Grant, ConfigurationError> {
         None => Grant::new(address, protocol, ports)?,
         Some(range) => Grant::behind(address, range, protocol, ports)?,
     };
-    Ok(match wire.network {
+    let grant = match wire.network {
         None => grant,
         Some(network) => grant.elsewhere(OverlayNetwork::parse(&network.id, &network.range)?),
+    };
+    Ok(if wire.connector_id.is_empty() {
+        grant
+    } else {
+        grant.with_connector(
+            ConnectorId::parse(&wire.connector_id)
+                .map_err(|_| ConfigurationError::BadConnector(wire.connector_id.clone()))?,
+        )
     })
 }
 

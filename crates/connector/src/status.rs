@@ -3,17 +3,20 @@
 //!
 //! It dials nothing and asks no running connector, so it answers the same
 //! whether the connector is running, stopped or has never started: who it
-//! is, when its certificate expires, and the configuration it last applied,
-//! verified again exactly as the connector verifies it on start.
+//! is, when its certificate expires, the configuration it last applied,
+//! verified again exactly as the connector verifies it on start, and whether
+//! what it exchanges with each other connector is encrypted.
 
 use std::fmt::Write;
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use chord_common::identity::identity_files;
-use chord_identity::Expiry;
+use chord_common::{ConnectorId, ConnectorPolicy, OverlayAddress};
+use chord_identity::{Expiry, day_in_words};
 
 use crate::desired_state::ConfigurationKeeper;
+use crate::encryption::{EncryptedWith, encrypted_with_at};
 use crate::identity::IdentityStore;
 use crate::state::StateStore;
 
@@ -64,12 +67,65 @@ pub fn describe(identity_dir: &Path) -> Result<String, String> {
             for relay in configuration.relays() {
                 let _ = writeln!(description, "relay {relay}");
             }
+            match StateStore::beside_identity(identity_dir).load_encrypted() {
+                Ok(encrypted_with) => {
+                    description += &traffic_with_each(configuration.policy(), &encrypted_with);
+                }
+                Err(error) => {
+                    let _ = writeln!(
+                        description,
+                        "cannot tell which traffic is encrypted: {error}"
+                    );
+                }
+            }
         }
         None => {
             let _ = writeln!(description, "no configuration yet");
         }
     }
     Ok(description)
+}
+
+/// Whether what is exchanged with each connector of `policy` is encrypted, a
+/// line each.
+fn traffic_with_each(policy: &ConnectorPolicy, encrypted_with: &EncryptedWith) -> String {
+    policy
+        .peers()
+        .into_iter()
+        .map(|(address, connector)| traffic_with(address, connector, encrypted_with))
+        .collect()
+}
+
+fn traffic_with(
+    address: OverlayAddress,
+    connector: Option<ConnectorId>,
+    encrypted_with: &EncryptedWith,
+) -> String {
+    let encrypted = match connector {
+        Some(connector) => encrypted_with.get(&connector).copied(),
+        None => encrypted_with_at(encrypted_with, address).map(|(_, encrypted)| encrypted),
+    };
+    match encrypted.map(|encrypted| encrypted.agreed) {
+        Some(Some(agreed)) => {
+            let since = day_in_words(agreed);
+            return format!("traffic with {address} is encrypted between the two, since {since}\n");
+        }
+        // Only this side is known to keep to it.
+        Some(None) => {
+            return format!(
+                "traffic with {address} is stopped: that connector can encrypt, but the two have not agreed a key. This one sends it nothing readable and accepts nothing readable from it; what it sends may still be readable on the way\n"
+            );
+        }
+        None => {}
+    }
+    if connector.is_some() {
+        return format!(
+            "traffic with {address} is not encrypted: that connector has not answered. It may not be connected, or may be too old to encrypt\n"
+        );
+    }
+    format!(
+        "traffic with {address} is not encrypted: the signed permissions were signed by an older chord, and do not name the connector there\n"
+    )
 }
 
 #[cfg(test)]
@@ -80,12 +136,14 @@ mod tests {
 
     use chord_ca::{DevPki, DevPkiOptions, IdentityShape, pki_files};
     use chord_common::{
-        ConnectorId, ConnectorPolicy, HttpsUrl, OverlayAddress, OverlayNetwork, TrustDomain,
+        ConnectorId, ConnectorPolicy, Grant, GrantProtocol, HttpsUrl, OverlayAddress,
+        OverlayNetwork, TrustDomain,
     };
     use chord_identity::{ConfigurationSigningAuthority, TrustAnchors};
     use chord_proto::{ConnectorConfiguration, DocumentSigner, RenewalOverrides};
 
     use super::*;
+    use crate::encryption::Encrypted;
 
     const A: &str = "00000000-0000-4000-8000-00000000000a";
 
@@ -146,6 +204,21 @@ mod tests {
     #[test]
     fn a_saved_configuration_gives_the_address_and_relays() {
         let (pki, identity_dir) = enrolled("configured");
+        configure(&pki, &identity_dir, ConnectorPolicy::none());
+
+        let description = describe(&identity_dir).unwrap();
+        assert!(
+            description.contains("address 100.96.0.2 in network "),
+            "{description}"
+        );
+        assert!(
+            description.ends_with("relay https://relay-1:4433\n"),
+            "{description}"
+        );
+    }
+
+    /// Saves the configuration with `policy`, signed, as the connector does.
+    fn configure(pki: &DevPki, identity_dir: &Path, policy: ConnectorPolicy) {
         let anchors =
             TrustAnchors::from_pem(&std::fs::read(pki.path(pki_files::ROOT_CERT)).unwrap())
                 .unwrap();
@@ -157,7 +230,7 @@ mod tests {
             vec![HttpsUrl::parse("https://relay-1:4433").unwrap()],
             OverlayNetwork::parse("5f0c2c8e-5d4b-4f7e-9a51-3b2f6f1d9e20", "100.96.0.0/20").unwrap(),
             OverlayAddress::new(Ipv4Addr::new(100, 96, 0, 2)),
-            ConnectorPolicy::none(),
+            policy,
             anchors,
             RenewalOverrides::none(),
             Vec::new(),
@@ -167,19 +240,51 @@ mod tests {
             .unwrap()
             .sign(&configuration, ConnectorId::parse(A).unwrap(), 1)
             .unwrap();
-        StateStore::beside_identity(&identity_dir)
+        StateStore::beside_identity(identity_dir)
             .save_document(&document.bytes)
             .unwrap();
+    }
 
+    /// One connector encrypted with, one that has not answered, one the
+    /// permissions do not name, and one that no key was agreed with.
+    #[test]
+    fn whether_traffic_is_encrypted_is_said_for_each_connector() {
+        let (pki, identity_dir) = enrolled("encrypted");
+        let id = |last: char| {
+            ConnectorId::parse(&format!("00000000-0000-4000-8000-00000000000{last}")).unwrap()
+        };
+        let at = |host| OverlayAddress::new(Ipv4Addr::new(100, 96, 0, host));
+        let to = |host| Grant::new(at(host), GrantProtocol::Any, vec![]).unwrap();
+        let policy = ConnectorPolicy::new(
+            vec![
+                to(3).with_connector(id('b')),
+                to(4).with_connector(id('c')),
+                to(6).with_connector(id('d')),
+            ],
+            vec![to(5)],
+        );
+        configure(&pki, &identity_dir, policy);
+        let encrypted = Encrypted {
+            at: at(3),
+            agreed: Some(UNIX_EPOCH + Duration::from_secs(1_798_588_800)),
+        };
+        let only_proved = Encrypted {
+            at: at(6),
+            agreed: None,
+        };
+        StateStore::beside_identity(&identity_dir)
+            .save_encrypted(&EncryptedWith::from([
+                (id('b'), encrypted),
+                (id('d'), only_proved),
+            ]))
+            .unwrap();
+
+        let lines = "traffic with 100.96.0.3 is encrypted between the two, since 30 December 2026\n\
+                 traffic with 100.96.0.4 is not encrypted: that connector has not answered. It may not be connected, or may be too old to encrypt\n\
+                 traffic with 100.96.0.5 is not encrypted: the signed permissions were signed by an older chord, and do not name the connector there\n\
+                 traffic with 100.96.0.6 is stopped: that connector can encrypt, but the two have not agreed a key. This one sends it nothing readable and accepts nothing readable from it; what it sends may still be readable on the way\n";
         let description = describe(&identity_dir).unwrap();
-        assert!(
-            description.contains("address 100.96.0.2 in network "),
-            "{description}"
-        );
-        assert!(
-            description.contains("relay https://relay-1:4433"),
-            "{description}"
-        );
+        assert!(description.ends_with(lines), "{description}");
     }
 
     /// Only a connector that runs from a signed file is told to renew: on

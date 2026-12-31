@@ -12,6 +12,9 @@
 //! deleted in Chord       empty the secret, so a dead identity is not restored
 //! ```
 //!
+//! Which connectors this one has encrypted with is copied and restored too: a
+//! pod that forgot would send them what a relay can read.
+//!
 //! The folder stays the one place the identity is read from; the secret is
 //! only a copy. Nothing else in the connector knows the secret exists.
 //!
@@ -34,6 +37,7 @@ use tracing::{info, warn};
 
 use crate::https::{HttpsError, send};
 use crate::identity::{IdentityStore, IdentityWriteError};
+use crate::state::{ENCRYPTED_WITH, StateStore};
 use crate::tls::TlsTrust;
 
 /// Where Kubernetes puts a pod's service account: its token, the namespace
@@ -114,23 +118,32 @@ impl IdentitySecret {
         let Some(files) = files_in(&secret).map_err(|reason| self.unreadable(reason))? else {
             return Ok(false);
         };
+        StateStore::beside_identity(store.dir()).save_encrypted_text(&files.encrypted_with)?;
         store.save(&files.private_key, &files.certificate, &files.trust_bundle)?;
         info!(secret = %self.name, "identity restored from its Kubernetes secret");
         Ok(true)
     }
 
     /// Copies the identity in `store` into the secret, now and again each
-    /// time `changed` says it was renewed, retrying each copy until it lands.
+    /// time `renewed` says it was renewed or `encrypted` that there is another
+    /// connector this one has encrypted with, retrying each copy until it lands.
     /// The connector runs on meanwhile: until a copy lands, only a move to
     /// another node would lose anything.
     ///
-    /// Never returns while `changed` has a sender; the caller ends it by
+    /// Never returns while either has a sender; the caller ends it by
     /// aborting its task.
-    pub async fn keep_copied(self, store: IdentityStore, mut changed: watch::Receiver<()>) {
+    pub async fn keep_copied(
+        self,
+        store: IdentityStore,
+        mut renewed: watch::Receiver<()>,
+        mut encrypted: watch::Receiver<()>,
+    ) {
         loop {
             self.copy_until_done(&store).await;
-            if changed.changed().await.is_err() {
-                return;
+            tokio::select! {
+                Ok(()) = renewed.changed() => {}
+                Ok(()) = encrypted.changed() => {}
+                else => return,
             }
         }
     }
@@ -210,9 +223,11 @@ impl IdentitySecret {
     }
 }
 
-/// An identity's three files, as text.
+/// An identity's three files, as text, and with them the connectors this one
+/// has encrypted with. An older `chord` kept none of those in the secret.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct IdentityFiles {
+    encrypted_with: String,
     private_key: String,
     certificate: String,
     trust_bundle: String,
@@ -225,6 +240,9 @@ impl IdentityFiles {
                 .map_err(|error| format!("{}: {error}", dir.join(file).display()))
         };
         Ok(Self {
+            encrypted_with: StateStore::beside_identity(dir)
+                .load_encrypted_text()
+                .map_err(|error| error.to_string())?,
             private_key: read(identity_files::PRIVATE_KEY)?,
             certificate: read(identity_files::CERTIFICATE)?,
             trust_bundle: read(identity_files::TRUST_BUNDLE)?,
@@ -239,11 +257,12 @@ impl IdentityFiles {
 /// The patch that puts `files` in the secret. A secret's values are base64.
 fn patch_body(files: &IdentityFiles) -> Vec<u8> {
     let data: Map<String, Value> = FILES
-        .iter()
+        .into_iter()
         .zip(files.in_order())
+        .chain([(ENCRYPTED_WITH, files.encrypted_with.as_str())])
         .map(|(name, text)| {
             (
-                (*name).to_owned(),
+                name.to_owned(),
                 Value::String(boring::base64::encode_block(text.as_bytes())),
             )
         })
@@ -255,8 +274,9 @@ fn patch_body(files: &IdentityFiles) -> Vec<u8> {
 /// removes a key given as null.
 fn clearing_body() -> Vec<u8> {
     let data: Map<String, Value> = FILES
-        .iter()
-        .map(|name| ((*name).to_owned(), Value::Null))
+        .into_iter()
+        .chain([ENCRYPTED_WITH])
+        .map(|name| (name.to_owned(), Value::Null))
         .collect();
     json!({ "data": data }).to_string().into_bytes()
 }
@@ -268,21 +288,27 @@ fn files_in(secret: &[u8]) -> Result<Option<IdentityFiles>, String> {
     let secret: Value =
         serde_json::from_slice(secret).map_err(|error| format!("not JSON: {error}"))?;
     let data = secret.get("data").and_then(Value::as_object);
-    let mut texts = Vec::with_capacity(FILES.len());
-    for name in FILES {
+    let text_of = |name: &str| {
         let Some(value) = data.and_then(|data| data.get(name)) else {
-            continue;
+            return Ok(None);
         };
         let encoded = value
             .as_str()
             .ok_or_else(|| format!("{name} is not text"))?;
         let bytes = boring::base64::decode_block(encoded)
             .map_err(|error| format!("{name} is not base64: {error}"))?;
-        let text = String::from_utf8(bytes).map_err(|_| format!("{name} is not text"))?;
-        texts.push(text);
+        String::from_utf8(bytes)
+            .map(Some)
+            .map_err(|_| format!("{name} is not text"))
+    };
+    let mut texts = Vec::with_capacity(FILES.len());
+    for name in FILES {
+        texts.extend(text_of(name)?);
     }
+    let encrypted_with = text_of(ENCRYPTED_WITH)?.unwrap_or_default();
     match <[String; 3]>::try_from(texts) {
         Ok([private_key, certificate, trust_bundle]) => Ok(Some(IdentityFiles {
+            encrypted_with,
             private_key,
             certificate,
             trust_bundle,
@@ -302,6 +328,7 @@ mod tests {
 
     fn files() -> IdentityFiles {
         IdentityFiles {
+            encrypted_with: String::new(),
             private_key: "KEY".to_owned(),
             certificate: "CERT".to_owned(),
             trust_bundle: "BUNDLE".to_owned(),
@@ -324,6 +351,25 @@ mod tests {
         );
     }
 
+    /// And a secret from before there was any is as good as it was.
+    #[test]
+    fn the_secret_keeps_which_connectors_were_encrypted_with() {
+        let kept = IdentityFiles {
+            encrypted_with: "LINES\n".to_owned(),
+            ..files()
+        };
+        let secret = as_the_api_returns(&patch_body(&kept));
+        assert_eq!(files_in(&secret).unwrap(), Some(kept));
+
+        let mut older: Value = serde_json::from_slice(&secret).unwrap();
+        older["data"]
+            .as_object_mut()
+            .unwrap()
+            .remove(ENCRYPTED_WITH);
+        let older = older.to_string().into_bytes();
+        assert_eq!(files_in(&older).unwrap(), Some(files()));
+    }
+
     #[test]
     fn the_patch_carries_each_file_under_its_name_in_base64() {
         let patch: Value = serde_json::from_slice(&patch_body(&files())).unwrap();
@@ -340,7 +386,7 @@ mod tests {
     #[test]
     fn a_cleared_secret_holds_no_identity() {
         let cleared: Value = serde_json::from_slice(&clearing_body()).unwrap();
-        for name in FILES {
+        for name in FILES.into_iter().chain([ENCRYPTED_WITH]) {
             assert_eq!(cleared["data"][name], Value::Null);
         }
     }

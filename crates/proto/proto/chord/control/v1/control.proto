@@ -226,6 +226,11 @@ message Grant {
   // grant crosses from one network into another, and names a range. Absent
   // within one network. Only in a schema 4 document.
   OverlayNetwork network = 6;
+  // The connector at `address`, so that the two can prove to each other who
+  // they are and encrypt what they send. Empty in a document signed before
+  // documents said so; a reader that does not know this field needs no newer
+  // schema, because the grant permits the same without it.
+  string connector_id = 7;
 }
 
 // A run of ports, both ends included.

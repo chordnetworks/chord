@@ -37,7 +37,9 @@ pub use interface::NetworkInterface;
 pub use ip::{
     OverlayAddress, OverlayNetwork, OverlayNetworkError, OverlayNetworkId, ScopedAddress, SessionId,
 };
-pub use packet::{IpPacket, IpProtocol, MAX_PACKET_SIZE, OVERLAY_MTU, Transport};
+pub use packet::{
+    INTERFACE_MTU, IpPacket, IpProtocol, MAX_PACKET_SIZE, OVERLAY_MTU, SEALING_OVERHEAD, Transport,
+};
 pub use policy::{
     ConnectorPolicy, Grant, GrantProtocol, PacketFilter, PolicyError, Port, PortRange, Refusal,
     RefusalNotices,

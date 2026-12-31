@@ -19,6 +19,8 @@
 //!   configuration with, from the dedicated configuration signing
 //!   intermediate, and [`signer_trust`] decides whether a presented chain is
 //!   one of them.
+//! - [`peer`] is how one connector proves to another which one it is, with no
+//!   server between them that either has to believe.
 //!
 //! [`expiry`] says when a certificate ends, and whether that is close.
 //!
@@ -36,15 +38,17 @@ pub mod anchors;
 pub mod client;
 pub mod expiry;
 pub mod issuance;
+pub mod peer;
 pub mod signer_trust;
 pub mod signing;
 pub mod verification;
 
 pub use anchors::{AnchorError, TrustAnchors};
-pub use expiry::{Expiry, ExpiryError};
+pub use expiry::{Expiry, ExpiryError, day_in_words};
 pub use issuance::{
     AuthorityError, CertificateRecord, ConnectorAuthority, IssuedCertificate, SigningRequest,
 };
+pub use peer::{OwnProof, PeerRefusal, VerifiedPeer, verify_peer};
 pub use signer_trust::{ConfigurationSignerTrust, SignerRefusal, VerifiedSigner};
 pub use signing::{ConfigurationSigningAuthority, SigningCertificate};
 pub use verification::{

@@ -5,7 +5,9 @@
   </picture>
 </p>
 
-<h3 align="center">Connect machines on different private networks.<br>The machines you connect open no ports.</h3>
+<h3 align="center">Trustless private connectivity between you and your customers.</h3>
+
+<p align="center">And between your own clouds, servers and on-prem machines.<br>One command to join. Open source.</p>
 
 <p align="center">
   <a href="https://github.com/chordnetworks/chord/releases"><img alt="Latest release" src="https://img.shields.io/github/v/release/chordnetworks/chord?label=release&color=5b45e0"></a>
@@ -27,9 +29,15 @@
 </picture>
 </p>
 
-You have a server in one cloud, a database in another, and a machine under a
-desk. Chord gives each one a private address, so they can reach each other as if
-they were on one network. Nothing reaches anything until you say it may.
+Your product needs a database inside your customer's network. On
+[Chord Cloud](docs/hosted.md) you ask for just that, and your request lets nothing
+through until they approve it. By *trustless* we mean that neither side opens its
+network to the other: a permission names what may be reached, and they can take back
+what they approved whenever they like.
+
+Or join up your own: a server in one cloud, a database in another, a machine under a
+desk. Each gets a private address, as if they were all on one network, and nothing
+reaches anything until you say it may.
 
 ## Try it
 
@@ -143,7 +151,9 @@ Put a connector on one machine beside it, and
 
 **Your customers' networks.** Your product needs a database inside your
 customer's network. With Chord Cloud you ask, they approve exactly that,
-and they can take it back whenever they like.
+and they can take it back whenever they like. With a server of your own there is no
+page for them to approve on: whoever runs the server decides. The approval page is
+part of Chord Cloud, and is not in this repository.
 
 <p align="center">
   <picture>

@@ -10,6 +10,10 @@
 //! whether a packet may pass: which ports it runs between, and whether it
 //! opens a connection. That is as far as anything looks. What an application
 //! sent is never read.
+//!
+//! What an encrypted packet looks like from outside is in [`envelope`].
+
+mod envelope;
 
 use std::fmt;
 use std::net::Ipv4Addr;
@@ -20,6 +24,8 @@ use crate::error::PacketError;
 use crate::icmp::{self, IcmpMessage};
 use crate::ip::OverlayAddress;
 
+pub use envelope::{INTERFACE_MTU, SEALING_OVERHEAD};
+
 /// Largest packet the system accepts anywhere, matching a standard Ethernet
 /// MTU. Anything larger from a peer is rejected before parsing.
 pub const MAX_PACKET_SIZE: usize = 1500;
@@ -29,12 +35,14 @@ pub const MAX_PACKET_SIZE: usize = 1500;
 /// QUIC datagrams must fit in a single UDP payload, which quiche caps at
 /// 1350 bytes, minus QUIC and HTTP/3 framing. 1280 leaves comfortable margin
 /// and matches the IPv6 minimum MTU, which applications already tolerate.
-/// The TUN interface is configured with this MTU so the kernel never asks
-/// us to send more.
+/// A connector's machine is told a smaller one, [`INTERFACE_MTU`], because
+/// encrypting a packet makes it longer.
 pub const OVERLAY_MTU: usize = 1280;
 
 /// Length of an IPv4 header with no options.
 const MIN_IPV4_HEADER_LEN: usize = 20;
+/// The time to live of a packet built here.
+pub(crate) const DEFAULT_TTL: u8 = 64;
 
 /// IPv4 says where a piece of a split packet belongs in units of eight bytes.
 const FRAGMENT_OFFSET_UNIT: usize = 8;
@@ -132,6 +140,30 @@ pub struct IpPacket {
 }
 
 impl IpPacket {
+    /// Builds a packet of `protocol` around `payload`, with no IP options.
+    pub fn between(
+        source: Ipv4Addr,
+        destination: Ipv4Addr,
+        protocol: IpProtocol,
+        payload: &[u8],
+    ) -> Result<Self, PacketError> {
+        let len = MIN_IPV4_HEADER_LEN + payload.len();
+        let declared = u16::try_from(len).map_err(|_| PacketError::TooLarge {
+            len,
+            max: MAX_PACKET_SIZE,
+        })?;
+        let mut bytes = Vec::with_capacity(len);
+        bytes.extend_from_slice(&[0x45, 0x00]);
+        bytes.extend_from_slice(&declared.to_be_bytes());
+        bytes.extend_from_slice(&[0x00, 0x00, 0x40, 0x00]); // identification 0, don't fragment
+        bytes.extend_from_slice(&[DEFAULT_TTL, protocol.into(), 0x00, 0x00]);
+        bytes.extend_from_slice(&source.octets());
+        bytes.extend_from_slice(&destination.octets());
+        write_checksum(&mut bytes, 10);
+        bytes.extend_from_slice(payload);
+        Self::parse(Bytes::from(bytes))
+    }
+
     /// Validates `bytes` as an IPv4 packet. Never panics on malformed input.
     pub fn parse(bytes: Bytes) -> Result<Self, PacketError> {
         let len = bytes.len();
@@ -299,6 +331,29 @@ impl IpPacket {
             })
         }
     }
+}
+
+/// Computes the Internet checksum (RFC 1071) over `bytes` and stores it at
+/// `offset`, treating the checksum field as zero during the computation.
+pub(crate) fn write_checksum(bytes: &mut [u8], offset: usize) {
+    bytes[offset] = 0;
+    bytes[offset + 1] = 0;
+
+    let mut sum: u32 = 0;
+    for chunk in bytes.chunks(2) {
+        let word = if chunk.len() == 2 {
+            u16::from_be_bytes([chunk[0], chunk[1]])
+        } else {
+            u16::from(chunk[0]) << 8
+        };
+        sum += u32::from(word);
+    }
+    while sum >> 16 != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    // After folding, `sum` fits in 16 bits by construction.
+    let checksum = !u16::try_from(sum).unwrap_or(u16::MAX);
+    bytes[offset..offset + 2].copy_from_slice(&checksum.to_be_bytes());
 }
 
 impl fmt::Debug for IpPacket {

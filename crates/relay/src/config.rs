@@ -11,6 +11,7 @@ use clap::Args;
 
 use crate::cluster::InstanceId;
 use crate::control::ControlSettings;
+use crate::print_traffic::TrafficPrinter;
 use crate::signed_file::SignedFileSettings;
 
 /// `chord relay run`'s flags, before files are read.
@@ -106,6 +107,13 @@ pub struct RelayConfig {
     /// this relay serves, how much traffic it carries, and when it fails.
     #[arg(long, env = "CHORD_RELAY_METRICS_LISTEN")]
     metrics_listen: Option<SocketAddr>,
+
+    /// Print every packet this relay carries to its output, as bytes and as
+    /// the text in them, to see for yourself what it can read. Everything not
+    /// encrypted is printed as it is, passwords included. For a moment's
+    /// look, never left on.
+    #[arg(long, env = "CHORD_RELAY_PRINT_TRAFFIC")]
+    print_traffic: bool,
 }
 
 impl RelayConfig {
@@ -175,6 +183,9 @@ impl RelayConfig {
             metrics_listen: self.metrics_listen,
             control,
             signed_file,
+            print_traffic: self
+                .print_traffic
+                .then(|| TrafficPrinter::new(std::io::stdout())),
         })
     }
 }
@@ -198,6 +209,8 @@ pub struct LoadedRelayConfig {
     /// The file `chord ca sign` wrote, when the relay runs with no control
     /// plane.
     pub signed_file: Option<SignedFileSettings>,
+    /// Where to print every packet carried, or `None` to print nothing.
+    pub print_traffic: Option<TrafficPrinter>,
 }
 
 /// What a relay needs to join others in a cluster.

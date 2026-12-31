@@ -5,6 +5,11 @@
 //! never leak into overlay or transport code. It knows nothing about the
 //! HTTP/3 library: headers are plain name/value pairs and datagrams are byte
 //! slices. See `docs/masque.md` for the wire formats.
+//!
+//! What two connectors send each other to agree keys is Chord's own format,
+//! not one of those RFCs', and is in [`key_agreement`].
+
+pub mod key_agreement;
 
 use std::net::Ipv4Addr;
 

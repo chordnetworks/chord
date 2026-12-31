@@ -16,7 +16,7 @@
 //! It is Linux-only; on other platforms the type exists so the crate compiles
 //! but creation fails at runtime.
 
-use chord_common::{IpPacket, NetworkInterface, OVERLAY_MTU, OverlayAddress, TransportError};
+use chord_common::{INTERFACE_MTU, IpPacket, NetworkInterface, OverlayAddress, TransportError};
 
 /// How to create and address the interface.
 #[derive(Debug, Clone)]
@@ -31,7 +31,7 @@ impl TunConfig {
         Self {
             name: name.into(),
             address,
-            mtu: OVERLAY_MTU,
+            mtu: INTERFACE_MTU,
         }
     }
 }

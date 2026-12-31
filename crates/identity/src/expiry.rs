@@ -51,17 +51,7 @@ impl Expiry {
 
     /// "expires 30 November 2027 (364 days)", or "expired 30 November 2027".
     pub fn in_words(&self, now: SystemTime) -> String {
-        let seconds = self
-            .at
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |since| since.as_secs());
-        let date = i64::try_from(seconds)
-            .ok()
-            .and_then(|seconds| OffsetDateTime::from_unix_timestamp(seconds).ok())
-            .map_or_else(
-                || format!("at Unix second {seconds}"),
-                |at| format!("{} {} {}", at.day(), at.month(), at.year()),
-            );
+        let date = day_in_words(self.at);
         match self.days_left(now) {
             ended if ended < 0 => format!("expired {date}"),
             1 => format!("expires {date} (1 day)"),
@@ -80,6 +70,20 @@ impl Expiry {
 pub fn of_certificate_pem(pem: &[u8]) -> Result<Expiry, ExpiryError> {
     let certificate = X509::from_pem(pem)?;
     Expiry::of_certificate(&certificate)
+}
+
+/// The day `at` falls on, for a person to read: "30 November 2027".
+pub fn day_in_words(at: SystemTime) -> String {
+    let seconds = at
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs());
+    i64::try_from(seconds)
+        .ok()
+        .and_then(|seconds| OffsetDateTime::from_unix_timestamp(seconds).ok())
+        .map_or_else(
+            || format!("at Unix second {seconds}"),
+            |at| format!("{} {} {}", at.day(), at.month(), at.year()),
+        )
 }
 
 #[cfg(test)]

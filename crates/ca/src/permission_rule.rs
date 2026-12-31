@@ -42,7 +42,9 @@ pub struct Permission {
 }
 
 /// One grant a case expects: at the address of `at`, for this protocol,
-/// these ports and this range behind the permission's destination.
+/// these ports and this range behind the permission's destination. The grant
+/// also names the connector `at` is, which each test adds: only it knows the
+/// ids it gave the two.
 #[derive(Debug, Clone, Copy)]
 pub struct ExpectedGrant {
     pub at: End,

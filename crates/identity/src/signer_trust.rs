@@ -122,7 +122,7 @@ impl ConfigurationSignerTrust {
         let (leaf, presented_intermediates) =
             chain.split_first().ok_or(SignerRefusal::NoCertificate)?;
 
-        let issuer = self.verified_issuer(leaf, presented_intermediates)?;
+        let issuer = verified_issuer(&self.anchors, leaf, presented_intermediates)?;
         if uris(&issuer) != [self.trust_domain.configuration_signing_ca_uri()] {
             return Err(SignerRefusal::WrongIssuer);
         }
@@ -143,49 +143,49 @@ impl ConfigurationSignerTrust {
             not_after_unix,
         })
     }
+}
 
-    /// Verifies `leaf` up to a trust anchor and returns the certificate that
-    /// issued it, as the verified chain — not the presented one — says.
-    fn verified_issuer(
-        &self,
-        leaf: &X509Ref,
-        presented_intermediates: &[X509],
-    ) -> Result<X509, SignerRefusal> {
-        let untrusted_error =
-            |error: boring::error::ErrorStack| SignerRefusal::Untrusted(error.to_string());
-        let mut store = X509StoreBuilder::new().map_err(untrusted_error)?;
-        for anchor in self.anchors.certificates() {
-            store.add_cert(anchor).map_err(untrusted_error)?;
-        }
-        let store = store.build();
-        let mut untrusted = Stack::new().map_err(untrusted_error)?;
-        for intermediate in presented_intermediates {
-            untrusted
-                .push(intermediate.clone())
-                .map_err(untrusted_error)?;
-        }
-
-        let mut context = X509StoreContext::new().map_err(untrusted_error)?;
-        context
-            .init(&store, leaf, &untrusted, |context| {
-                if !context.verify_cert()? {
-                    let refusal = match context.verify_result().err() {
-                        Some(X509VerifyError::CERT_NOT_YET_VALID) => SignerRefusal::NotYetValid,
-                        Some(error) => SignerRefusal::Untrusted(error.to_string()),
-                        None => SignerRefusal::Untrusted("chain did not verify".to_owned()),
-                    };
-                    return Ok(Err(refusal));
-                }
-                // The verified chain runs leaf, issuer, ..., anchor. A signer
-                // issued directly by an anchor has no intermediate at all,
-                // which is itself a refusal: only the signing CA may sign.
-                let issuer = context
-                    .chain()
-                    .and_then(|chain| chain.iter().nth(1).map(ToOwned::to_owned));
-                Ok(issuer.ok_or(SignerRefusal::WrongIssuer))
-            })
-            .map_err(untrusted_error)?
+/// Verifies `leaf` up to a trust anchor and returns the certificate that
+/// issued it, as the verified chain — not the presented one — says.
+pub(crate) fn verified_issuer(
+    anchors: &TrustAnchors,
+    leaf: &X509Ref,
+    presented_intermediates: &[X509],
+) -> Result<X509, SignerRefusal> {
+    let untrusted_error =
+        |error: boring::error::ErrorStack| SignerRefusal::Untrusted(error.to_string());
+    let mut store = X509StoreBuilder::new().map_err(untrusted_error)?;
+    for anchor in anchors.certificates() {
+        store.add_cert(anchor).map_err(untrusted_error)?;
     }
+    let store = store.build();
+    let mut untrusted = Stack::new().map_err(untrusted_error)?;
+    for intermediate in presented_intermediates {
+        untrusted
+            .push(intermediate.clone())
+            .map_err(untrusted_error)?;
+    }
+
+    let mut context = X509StoreContext::new().map_err(untrusted_error)?;
+    context
+        .init(&store, leaf, &untrusted, |context| {
+            if !context.verify_cert()? {
+                let refusal = match context.verify_result().err() {
+                    Some(X509VerifyError::CERT_NOT_YET_VALID) => SignerRefusal::NotYetValid,
+                    Some(error) => SignerRefusal::Untrusted(error.to_string()),
+                    None => SignerRefusal::Untrusted("chain did not verify".to_owned()),
+                };
+                return Ok(Err(refusal));
+            }
+            // The verified chain runs leaf, issuer, ..., anchor. A leaf with
+            // no issuer is an anchor itself, and no root is a signer or a
+            // connector.
+            let issuer = context
+                .chain()
+                .and_then(|chain| chain.iter().nth(1).map(ToOwned::to_owned));
+            Ok(issuer.ok_or(SignerRefusal::WrongIssuer))
+        })
+        .map_err(untrusted_error)?
 }
 
 /// Checks the signer's extended key usage is code signing and nothing else,
@@ -216,7 +216,7 @@ fn check_purpose(leaf: &X509Ref) -> Result<i64, SignerRefusal> {
     Ok(parsed.validity().not_after.timestamp())
 }
 
-fn uris(certificate: &X509Ref) -> Vec<String> {
+pub(crate) fn uris(certificate: &X509Ref) -> Vec<String> {
     certificate
         .subject_alt_names()
         .map(|names| {

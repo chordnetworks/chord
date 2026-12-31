@@ -1,7 +1,5 @@
-# Every push and pull request: formatting, lints and the full test suite.
-# This repository holds only the open crates, so the whole workspace is
-# exactly those. rust-toolchain.toml picks the toolchain and its components;
-# rustup, already on GitHub's runners, installs it on first use.
+# Every push to main and every pull request: build it all, check it all,
+# publish nothing.
 name: CI
 
 on:
@@ -13,21 +11,26 @@ permissions:
   contents: read
 
 jobs:
-  check:
+  build:
+    name: Build
+    uses: ./.github/workflows/build.yml
+
+  # The release's last script, up to where it would publish, so that the first
+  # to find it broken is a push and not a release.
+  dry-run:
+    name: Release dry run
+    needs: build
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      # BoringSSL's build needs cmake, which the runner has; the control
-      # protocol's generated code needs protoc, which it does not.
-      - name: Install protoc
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends protobuf-compiler
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: target/public-release/built
+          merge-multiple: true
 
-      - name: Formatting
-        run: cargo fmt --all --check
-
-      - name: Lints
-        run: cargo clippy --workspace --all-targets -- -D warnings
-
-      - name: Tests
-        run: cargo test --workspace
+      - name: Put the release together
+        run: scripts/release/publish.sh --dry-run

@@ -39,7 +39,9 @@
 //!
 //! Each permission is in two policies: the destination's address in the
 //! source's `may_reach`, and the source's address in the destination's
-//! `reachable_by`, with the same protocol, ports and range behind. This
+//! `reachable_by`, with the same protocol, ports and range behind. Each also
+//! names the connector at that address, so the two can encrypt to each other
+//! and be sure of whom. This
 //! rule also lives in the hosted control plane's permission queries: change
 //! both together. Both are tested on the same cases, in
 //! [`crate::permission_rule`].
@@ -188,9 +190,12 @@ impl PermissionsFile {
             .map_err(|error| PermissionsError::Network(error.to_string()))?;
         let mut connectors = self.connectors(network)?;
         self.give_ports(&mut connectors)?;
-        let addresses: HashMap<&str, OverlayAddress> = connectors
+        let named: HashMap<&str, (OverlayAddress, ConnectorId)> = connectors
             .iter()
-            .map(|connector| (connector.name.as_str(), connector.address))
+            .map(|connector| {
+                let at = (connector.address, connector.id);
+                (connector.name.as_str(), at)
+            })
             .collect();
 
         let mut may_reach: HashMap<&str, Vec<Grant>> = HashMap::new();
@@ -202,14 +207,14 @@ impl PermissionsFile {
                 to: permission.to.clone(),
                 reason,
             };
-            let address_of = |name: &str| {
-                addresses
+            let connector_called = |name: &str| {
+                named
                     .get(name)
                     .copied()
                     .ok_or_else(|| refused(format!("there is no connector called {name:?}")))
             };
-            let source = address_of(&permission.from)?;
-            let destination = address_of(&permission.to)?;
+            let source = connector_called(&permission.from)?;
+            let destination = connector_called(&permission.to)?;
             if source == destination {
                 return Err(refused(
                     "a connector needs no permission to reach itself".to_owned(),
@@ -243,18 +248,21 @@ impl PermissionsFile {
                 });
             }
 
-            let grant_at = |address| match behind {
-                None => Grant::new(address, protocol, ports.clone()),
-                Some(range) => Grant::behind(address, range, protocol, ports.clone()),
+            let grant_with = |(address, connector)| {
+                let grant = match behind {
+                    None => Grant::new(address, protocol, ports.clone()),
+                    Some(range) => Grant::behind(address, range, protocol, ports.clone()),
+                };
+                grant.map(|grant| grant.with_connector(connector))
             };
             may_reach
                 .entry(permission.from.as_str())
                 .or_default()
-                .push(grant_at(destination).map_err(|error| refused(error.to_string()))?);
+                .push(grant_with(destination).map_err(|error| refused(error.to_string()))?);
             reachable_by
                 .entry(permission.to.as_str())
                 .or_default()
-                .push(grant_at(source).map_err(|error| refused(error.to_string()))?);
+                .push(grant_with(source).map_err(|error| refused(error.to_string()))?);
         }
 
         let connectors = connectors
@@ -475,6 +483,14 @@ mod tests {
         text
     }
 
+    fn id(end: End) -> ConnectorId {
+        ConnectorId::parse(match end {
+            End::Web => WEB_ID,
+            End::Db => DB_ID,
+        })
+        .unwrap()
+    }
+
     fn grant(expected: &ExpectedGrant) -> Grant {
         let protocol: GrantProtocol = expected.protocol.parse().unwrap();
         let ports = expected
@@ -482,16 +498,16 @@ mod tests {
             .iter()
             .map(|&(first, last)| PortRange::new(first, last).unwrap())
             .collect();
-        match expected.behind {
-            None => Grant::new(address(expected.at), protocol, ports).unwrap(),
+        let grant = match expected.behind {
+            None => Grant::new(address(expected.at), protocol, ports),
             Some(range) => Grant::behind(
                 address(expected.at),
                 range.parse().unwrap(),
                 protocol,
                 ports,
-            )
-            .unwrap(),
-        }
+            ),
+        };
+        grant.unwrap().with_connector(id(expected.at))
     }
 
     fn policy(expected: ExpectedPolicy) -> ConnectorPolicy {

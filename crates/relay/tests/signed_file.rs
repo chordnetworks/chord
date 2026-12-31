@@ -146,6 +146,7 @@ fn relay_from(pki: &DevPki, file: PathBuf) -> LoadedRelayConfig {
         cluster: None,
         metrics_listen: None,
         control: None,
+        print_traffic: None,
         signed_file: Some(SignedFileSettings {
             path: file,
             anchors: TrustAnchors::from_pem(&std::fs::read(&root).unwrap()).unwrap(),

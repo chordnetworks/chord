@@ -1,10 +1,13 @@
-//! Names the build this connector is, so `--version` and the hello to the
-//! control plane can say it.
+//! Names the version and build this connector is, so `--version` and the
+//! hello to the control plane can say it: `0.1.0+3f9c2ab1c4de`.
 //!
-//! A release passes its own version as `CHORD_BUILD_VERSION`: the image is built without `.git`, so nothing here
-//! could ask for it. A build from a checkout asks `git` for the commit
-//! instead, and a build with neither says `unknown`. Nothing is looked up
-//! once the connector runs.
+//! A release passes `CHORD_BUILD_VERSION`, because its images are built without
+//! `.git` and nothing here could ask for it. A public release takes its number
+//! from its tag, so it passes the whole version: number, `+` and build. A
+//! release into an environment passes the build alone, and the number is the
+//! workspace's. A build from a checkout asks `git` for the commit instead, and
+//! one with neither says `unknown`. Nothing is looked up once the connector
+//! runs.
 
 use std::process::Command;
 
@@ -14,7 +17,12 @@ fn main() {
         Ok(version) if !version.is_empty() => version,
         _ => commit_from_git().unwrap_or_else(|| "unknown".to_owned()),
     };
-    println!("cargo:rustc-env=CHORD_CONNECTOR_BUILD={build}");
+    let version = if build.contains('+') {
+        build
+    } else {
+        format!("{}+{build}", env!("CARGO_PKG_VERSION"))
+    };
+    println!("cargo:rustc-env=CHORD_CONNECTOR_VERSION={version}");
 }
 
 /// This checkout's commit, as twelve characters, as a release names it.

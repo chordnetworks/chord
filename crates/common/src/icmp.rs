@@ -10,16 +10,13 @@
 
 use std::net::Ipv4Addr;
 
-use bytes::Bytes;
-
-use crate::packet::{IpPacket, Transport};
+use crate::packet::{IpPacket, IpProtocol, Transport, write_checksum};
 
 const ICMP_ECHO_REPLY: u8 = 0;
 const ICMP_DESTINATION_UNREACHABLE: u8 = 3;
 const ICMP_ECHO_REQUEST: u8 = 8;
 const ICMP_TIME_EXCEEDED: u8 = 11;
 const ICMP_PARAMETER_PROBLEM: u8 = 12;
-const ICMP_PROTOCOL: u8 = 1;
 /// Every ICMP message starts with these eight bytes.
 pub(crate) const HEADER_LEN: usize = 8;
 
@@ -65,7 +62,6 @@ pub fn classify(message: &[u8]) -> Option<IcmpMessage> {
     })
 }
 const IPV4_HEADER_LEN: usize = 20;
-const DEFAULT_TTL: u8 = 64;
 
 /// Builds a complete IPv4 packet carrying an ICMP echo request.
 pub fn echo_request(
@@ -90,7 +86,7 @@ pub fn echo_request(
 /// fragments: answering one piece of a large ping would produce a truncated
 /// reply, and the gateway is a diagnostic aid, not a full IP stack.
 pub fn echo_reply(packet: &IpPacket) -> Option<IpPacket> {
-    if packet.protocol() != crate::packet::IpProtocol::Icmp || packet.is_fragment() {
+    if packet.protocol() != IpProtocol::Icmp || packet.is_fragment() {
         return None;
     }
     let request = packet.payload();
@@ -109,7 +105,7 @@ pub fn echo_reply(packet: &IpPacket) -> Option<IpPacket> {
 /// Reads the identifier and sequence number of an ICMP echo message, if the
 /// packet is one.
 pub fn echo_identity(packet: &IpPacket) -> Option<(u16, u16)> {
-    if packet.protocol() != crate::packet::IpProtocol::Icmp {
+    if packet.protocol() != IpProtocol::Icmp {
         return None;
     }
     let icmp = packet.payload();
@@ -160,6 +156,24 @@ pub fn administratively_prohibited(refused: &IpPacket, from: Ipv4Addr) -> Option
     Some(wrap_in_ipv4(from, refused.source(), &report))
 }
 
+/// Whether `packet` is one of the two things a relay has to say from its own
+/// address: an answer to a ping ([`echo_reply`]), or the report that it
+/// refused a packet ([`administratively_prohibited`]). Neither is ever split.
+pub fn is_reply_or_refusal(packet: &IpPacket) -> bool {
+    packet.protocol() == IpProtocol::Icmp
+        && !packet.is_fragment()
+        && packet.payload().len() >= HEADER_LEN
+        && matches!(
+            packet.payload(),
+            [ICMP_ECHO_REPLY, 0, ..]
+                | [
+                    ICMP_DESTINATION_UNREACHABLE,
+                    ICMP_ADMINISTRATIVELY_PROHIBITED,
+                    ..
+                ]
+        )
+}
+
 /// Whether an ICMP error may be sent about `packet`. The Internet's rules
 /// (RFC 1122 §3.2.2) forbid one about:
 ///
@@ -183,53 +197,21 @@ fn may_be_reported_on(packet: &IpPacket) -> bool {
 }
 
 fn wrap_in_ipv4(source: Ipv4Addr, destination: Ipv4Addr, payload: &[u8]) -> IpPacket {
-    let total_len = IPV4_HEADER_LEN + payload.len();
-    let mut bytes = Vec::with_capacity(total_len);
-    bytes.extend_from_slice(&[0x45, 0x00]);
-    // Callers only build small diagnostic packets; a payload that large
-    // would already violate MAX_PACKET_SIZE.
-    let total_len_field = u16::try_from(total_len).unwrap_or(u16::MAX);
-    bytes.extend_from_slice(&total_len_field.to_be_bytes());
-    bytes.extend_from_slice(&[0x00, 0x00, 0x40, 0x00]); // identification 0, don't fragment
-    bytes.extend_from_slice(&[DEFAULT_TTL, ICMP_PROTOCOL, 0x00, 0x00]);
-    bytes.extend_from_slice(&source.octets());
-    bytes.extend_from_slice(&destination.octets());
-    write_checksum(&mut bytes[..IPV4_HEADER_LEN], 10);
-    bytes.extend_from_slice(payload);
-
-    // The header was built here with consistent lengths, so parsing cannot
-    // fail; falling back to an empty parse error would hide a bug, so this
-    // is one of the few places an expect is justified.
+    // Callers only build small diagnostic packets, far under the size limit
+    // that is all building one can fail on; falling back to an empty error
+    // would hide a bug, so this is one of the few places an expect is
+    // justified.
     #[allow(clippy::expect_used)]
-    IpPacket::parse(Bytes::from(bytes)).expect("locally built IPv4 header is valid")
-}
-
-/// Computes the Internet checksum (RFC 1071) over `bytes` and stores it at
-/// `offset`, treating the checksum field as zero during the computation.
-fn write_checksum(bytes: &mut [u8], offset: usize) {
-    bytes[offset] = 0;
-    bytes[offset + 1] = 0;
-
-    let mut sum: u32 = 0;
-    for chunk in bytes.chunks(2) {
-        let word = if chunk.len() == 2 {
-            u16::from_be_bytes([chunk[0], chunk[1]])
-        } else {
-            u16::from(chunk[0]) << 8
-        };
-        sum += u32::from(word);
-    }
-    while sum >> 16 != 0 {
-        sum = (sum & 0xffff) + (sum >> 16);
-    }
-    // After folding, `sum` fits in 16 bits by construction.
-    let checksum = !u16::try_from(sum).unwrap_or(u16::MAX);
-    bytes[offset..offset + 2].copy_from_slice(&checksum.to_be_bytes());
+    IpPacket::between(source, destination, IpProtocol::Icmp, payload)
+        .expect("a small ICMP packet is valid")
 }
 
 #[cfg(test)]
 mod tests {
+    use bytes::Bytes;
+
     use super::*;
+    use crate::packet::DEFAULT_TTL;
 
     fn verify_checksum(bytes: &[u8]) -> bool {
         let mut sum: u32 = 0;
