@@ -9,12 +9,12 @@
 #
 # Without a tag the number is the one in Cargo.toml, as for a push to main.
 #
-# A release is made of four programs, one for each system and processor, so
-# this runs on four machines. Nothing is built for a processor other than the
+# A release is made of three programs, for Linux on both processors and for a Mac
+# with Apple silicon, so this runs on three machines. Nothing is built for a processor other than the
 # machine's own. It writes to target/public-release/built/:
 #
 #   chord_linux_<processor>       with image_linux_<processor>.tar, or
-#   chord_macos_<processor>
+#   chord_macos_arm64
 #
 # Needs: for Linux, Docker with buildx, on Linux or a Mac. For macOS, a Mac
 # with Rust (rustup), cmake and protoc. Apple does not sign the program. That
@@ -64,10 +64,8 @@ case $system in
     macos)
         [ "$(uname -s)" = Darwin ] || fail "chord for macOS is built on a Mac, whose own tools link it"
         require_tools git cargo rustup cmake protoc
-        case $(uname -m) in
-            arm64) processor=arm64 ;;
-            *) processor=amd64 ;;
-        esac
+        [ "$(uname -m)" = arm64 ] || fail "a release has no chord for Intel Macs. docs/building.md says how to build one for yourself."
+        processor=arm64
         MACOSX_DEPLOYMENT_TARGET=$MACOS CHORD_BUILD_VERSION=$VERSION cargo build --release --locked -p chord
         cp target/release/chord "$BUILT/chord_macos_$processor"
         ;;

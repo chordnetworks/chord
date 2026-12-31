@@ -3,8 +3,8 @@
 #
 #   curl -fsSL https://raw.githubusercontent.com/chordnetworks/chord/main/install.sh | sh
 #
-# It works on Linux, and on a Mac, which runs no connector itself but sets
-# them up on Linux machines over SSH.
+# It works on Linux, and on a Mac with Apple silicon, which runs no connector
+# itself but sets them up on Linux machines over SSH.
 #
 # It is short so you can read it before you run it. It works out this
 # machine's system and processor, downloads chord and the release's checksum
@@ -37,6 +37,12 @@ Darwin)
 esac
 
 machine=$(uname -m)
+if [ "$system" = macos ] && [ "$machine" = x86_64 ]; then
+	# A terminal under Rosetta says x86_64 on Apple silicon too, so ask the Mac.
+	[ "$(sysctl -n hw.optional.arm64 2>/dev/null)" = 1 ] ||
+		refuse "Chord has no ready-made program for Intel Macs yet, but you can build it from source, as https://github.com/chordnetworks/chord/blob/main/docs/building.md#on-a-mac says. Nothing was changed."
+	machine=arm64
+fi
 case $machine in
 x86_64 | amd64) processor=amd64 ;;
 aarch64 | arm64) processor=arm64 ;;

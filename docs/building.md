@@ -16,6 +16,22 @@ which can be an older one, then what it was built from: `chord version` prints
 `chord 0.1.1+unknown` from Docker, and `chord 0.1.1+` and your commit from
 `cargo build`. The commit is the part to trust.
 
+## On a Mac
+
+Docker builds the Linux program, even on a Mac. For one that runs on the Mac
+itself, you need Rust, `cmake` and `protoc`. The install line has no program for
+Intel Macs yet, so this is how to get one there:
+
+```bash
+cargo build --release --locked -p chord
+sudo mkdir -p /usr/local/bin
+sudo cp target/release/chord /usr/local/bin/chord
+```
+
+On an Intel Mac, take `cmake` from [its own site](https://cmake.org/download/) and
+`protoc` from [its releases](https://github.com/protocolbuffers/protobuf/releases).
+Homebrew has neither ready-made for Intel, and spends a long time building them.
+
 ## Try what you built
 
 Put it in an image of its own:

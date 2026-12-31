@@ -65,8 +65,8 @@ Chord Cloud is Chord, run by us. It is [open by invitation](docs/hosted.md) for
 now. Create a connector on our website, the Console, and it gives you the token.
 
 **A shortcut:** if you can SSH to the machine, you can set it up without leaving
-your own computer, a Mac or Linux. Install `chord` on your computer with the same
-`curl` line, then:
+your own computer: Linux, or a Mac with Apple silicon. Install `chord` on your
+computer with the same `curl` line, then:
 
 ```bash
 chord connector join <token> --ssh ubuntu@web-1
@@ -170,7 +170,8 @@ part of Chord Cloud, and is not in this repository.
   server port`. That port listens on every address of the machine, so block it in
   the firewall if the machine is on the internet.
 - **Machines that join are Linux.** Your own computer can be a Mac, and set the
-  others up over SSH.
+  others up over SSH. There is no ready-made program for Intel Macs yet, but you
+  can [build one](docs/building.md#on-a-mac).
 - **All traffic goes through the relay.** Machines do not connect to each other
   directly.
 - **A relay can read what your programs do not encrypt.** It has to look at each

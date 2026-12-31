@@ -3,7 +3,8 @@
 # of is what every push has already proved.
 #
 # Each program is built on a machine of its own kind. The work is in
-# scripts/release/, which runs the same at a terminal.
+# scripts/release/, which runs the same at a terminal. A job takes under ten
+# minutes, and its time limit is for one that is stuck.
 name: Build and check
 
 on:
@@ -19,7 +20,7 @@ jobs:
   tests:
     name: Tests
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -46,10 +47,9 @@ jobs:
         include:
           - { system: linux, processor: amd64, runner: ubuntu-24.04 }
           - { system: linux, processor: arm64, runner: ubuntu-24.04-arm }
-          - { system: macos, processor: amd64, runner: macos-26-intel }
           - { system: macos, processor: arm64, runner: macos-26 }
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
+    timeout-minutes: 20
     env:
       SYSTEM: ${{ matrix.system }}
       # The tag names the release. Empty for a push to main or a pull request.
@@ -59,9 +59,19 @@ jobs:
         with:
           persist-credentials: false
 
+      # From protobuf's own release, so that it is the same one every time.
       - name: Install protoc
         if: matrix.system == 'macos'
-        run: brew install protobuf
+        env:
+          VERSION: "37.1"
+          SHA256: 0dbf9dd5ff09718aff74085866efacea8b9ae96f529f6be077c5b34d339529f1
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o protoc.zip \
+            "https://github.com/protocolbuffers/protobuf/releases/download/v$VERSION/protoc-$VERSION-osx-universal_binary.zip"
+          echo "$SHA256  protoc.zip" | shasum -a 256 -c
+          unzip -q protoc.zip -d protoc
+          echo "$RUNNER_TEMP/protoc/bin" >>"$GITHUB_PATH"
 
       - name: Build
         run: scripts/release/build.sh "$SYSTEM" "$TAG"

@@ -40,8 +40,8 @@ you, installs `chord` first if it is missing, and makes the connector a service
 that comes back after a reboot. The machine needs systemd, and your login there
 must be root or able to use `sudo`.
 
-Install `chord` on your own computer, a Mac or Linux, with the same line as above.
-Then:
+Install `chord` on your own computer, Linux or a Mac with Apple silicon, with the
+same line as above. Then:
 
 ```bash
 chord connector join <token> --ssh ubuntu@web-1

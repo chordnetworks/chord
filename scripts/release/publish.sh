@@ -11,8 +11,8 @@
 # target/public-release/built/, and publishes:
 #
 #   on GitHub, as the release v0.1.2
-#     chord_linux_amd64, chord_linux_arm64, chord_macos_amd64,
-#     chord_macos_arm64, SHA256SUMS and install.sh
+#     chord_linux_amd64, chord_linux_arm64, chord_macos_arm64, SHA256SUMS
+#     and install.sh
 #   on ghcr.io
 #     chordnetworks/chord:0.1.2 and :latest, each for both processors
 #
@@ -59,7 +59,7 @@ name_release "$tag"
 
 step "1/5  Gathering chord $VERSION"
 require_tools git docker curl
-for file in chord_linux_amd64 chord_linux_arm64 chord_macos_amd64 chord_macos_arm64 \
+for file in chord_linux_amd64 chord_linux_arm64 chord_macos_arm64 \
     image_linux_amd64.tar image_linux_arm64.tar; do
     [ -f "$BUILT/$file" ] || fail "$BUILT/$file is missing: scripts/release/build.sh makes it, on a machine of its kind"
 done

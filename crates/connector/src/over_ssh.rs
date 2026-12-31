@@ -343,7 +343,7 @@ fn has_connected_as_root(remote: &Remote, wait: Wait) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ssh::stand_in::{Call, StandIn, UPLOADS};
+    use crate::ssh::stand_in::{Call, StandIn, UPLOADS, write_program};
 
     const QUICK: Wait = Wait {
         tries: 2,
@@ -459,14 +459,12 @@ mod tests {
     /// records what it is asked.
     #[cfg(unix)]
     fn a_service(name: &str, text: &str) -> (std::path::PathBuf, std::path::PathBuf) {
-        use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("chord-service-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let systemctl = dir.join("systemctl");
         let script = "#!/bin/sh\necho \"$@\" >>\"$(dirname \"$0\")/asked\"\n";
-        std::fs::write(&systemctl, script).unwrap();
-        std::fs::set_permissions(&systemctl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_program(&systemctl, script);
         let unit = dir.join("unit");
         std::fs::write(&unit, text).unwrap();
         (unit, systemctl)
@@ -538,12 +536,7 @@ mod tests {
                 std::env::temp_dir().join(format!("chord-over-ssh-curl-{}", std::process::id()));
             std::fs::create_dir_all(&dir).unwrap();
             let program = dir.join("curl");
-            std::fs::write(&program, format!("#!/bin/sh\n{curl}\n")).unwrap();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-            }
+            write_program(&program, &format!("#!/bin/sh\n{curl}\n"));
             let status = std::process::Command::new("sh")
                 .args(["-c", INSTALL_CHORD])
                 .env(

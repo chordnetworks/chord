@@ -5,7 +5,36 @@
 //! The `chord` crate's tests use this same file, by its path, so it uses
 //! nothing from the crate it is in.
 
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+/// Writes `script` to `path` as a program, ready to run.
+///
+/// A shell writes it, not this process. Linux will not run a file that
+/// anything holds open for writing ("text file busy"), and tests run side by
+/// side: when another test starts a program, the new process briefly holds a
+/// copy of every file this one has open.
+///
+/// # Panics
+///
+/// If it cannot be written.
+pub fn write_program(path: &Path, script: &str) {
+    let mut shell = Command::new("sh")
+        .args(["-c", r#"cat > "$1" && chmod 755 "$1""#, "sh"])
+        .arg(path)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = shell.stdin.take().unwrap();
+    input.write_all(script.as_bytes()).unwrap();
+    drop(input);
+    assert!(
+        shell.wait().unwrap().success(),
+        "cannot write {}",
+        path.display()
+    );
+}
 
 /// How the stand-in answers an upload, as a machine would: the path of
 /// a new temporary file, numbered by the call.
@@ -59,12 +88,7 @@ exit 0
 "#,
             dir = dir.display()
         );
-        std::fs::write(&program, script).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        write_program(&program, &script);
         Self {
             program,
             dir: dir.to_owned(),

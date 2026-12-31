@@ -329,7 +329,7 @@ pub mod stand_in;
 #[cfg(test)]
 #[allow(clippy::unwrap_used, reason = "a test that fails may stop")]
 mod tests {
-    use super::stand_in::{StandIn, UPLOADS};
+    use super::stand_in::{StandIn, UPLOADS, write_program};
     use super::*;
 
     fn scratch(name: &str) -> std::path::PathBuf {
@@ -422,12 +422,7 @@ mod tests {
         let dir = scratch(name);
         std::fs::create_dir_all(&dir).unwrap();
         let sudo = dir.join("sudo");
-        std::fs::write(&sudo, "#!/bin/sh\necho 'Password:' >&2\nexec \"$@\"\n").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&sudo, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        write_program(&sudo, "#!/bin/sh\necho 'Password:' >&2\nexec \"$@\"\n");
         let sent = dir.join("sent");
         std::fs::write(&sent, "x").unwrap();
         let output = Command::new("sh")

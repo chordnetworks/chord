@@ -246,6 +246,22 @@ mod tests {
             .port()
     }
 
+    /// Whether `local_port` can be listened on within two seconds.
+    ///
+    /// Not at once, because another test may be starting a program: until it
+    /// runs, the new process holds a copy of every socket this one had open,
+    /// closed here or not. The wait blocks the only thread, on purpose, so a
+    /// listener whose task had not ended yet would never close.
+    fn is_soon_free(local_port: u16) -> bool {
+        (0..200).any(|_| {
+            let free = std::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, local_port)).is_ok();
+            if !free {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            free
+        })
+    }
+
     #[tokio::test]
     async fn a_port_no_longer_named_stops_listening() {
         let local_port = free_local_port();
@@ -266,11 +282,6 @@ mod tests {
         );
 
         listeners.follow(&[]).await;
-        assert!(
-            TcpListener::bind((Ipv4Addr::UNSPECIFIED, local_port))
-                .await
-                .is_ok(),
-            "the port is free again"
-        );
+        assert!(is_soon_free(local_port), "the port is free again");
     }
 }
